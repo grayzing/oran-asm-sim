@@ -38,6 +38,15 @@ it (35 GHz, mu=3, 100 MHz, 35 dBm per sector). Tiers sit on separate carriers, s
 interference is intra-tier only; each tier has its own PRB grid, slot length,
 noise per PRB and power model. Commands for non-controllable sectors (the macro)
 are ignored: they are always 0. Cell selection is max RSRP (+ per-tier CRE offset).
+
+RAN slicing (``cfg.slicing``, off by default)
+--------------------------------------------
+UEs belong to eMBB / URLLC / mMTC (``sim.ue_slice``; all eMBB when slicing is off). Every sector
+reserves a static share of its PRBs to each slice (:mod:`oran_asm_sim.slicing`); the PF scheduler
+runs independently per (sector, slice) on that slice's PRBs only. The slices of a sector transmit
+concurrently, so the sector is on air for the longest slice busy time, at a PRB load equal to the
+summed shares of the slices still transmitting. URLLC packets are queued per UE (FIFO) and their
+delivery latency is measured; mMTC reports the number of connected (attached) devices.
 """
 from __future__ import annotations
 
@@ -46,12 +55,14 @@ from typing import Dict, Optional
 import numpy as np
 
 from .channel import LargeScaleChannel, link_rates, mimo_eigs, o2i_loss_db, sample_mimo_channel, db2lin
-from .config import SimConfig
+from .config import SLICE_NAMES, SimConfig
 from .geometry import build_deployment
 from .mobility import TVCMobility
 from .power import ASM_TIMING, ORUPowerModel, SectorPowerModel
 from .scheduler import pf_schedule
-from .traffic import FTP3Traffic
+from .slicing import (PacketFIFO, ServiceCurve, assign_slices, prb_counts, slice_rbg_prbs, slice_stats,
+                      sliced_busy_energy)
+from .traffic import EMBB, MMTC, URLLC, FTP3Traffic
 
 ON, DEACT, SLEEP, ACT = 0, 1, 2, 3
 STATE_NAMES = ("on", "deactivating", "asleep", "activating")
@@ -85,6 +96,7 @@ class ORANSystemSimulator:
         self.prb_per_rbg = prb[st]                                                   # [S, B]
         self.rbg_valid = self.prb_per_rbg > 0
         self.overhead = np.array([t.radio.overhead for t in self.tiers])[st]
+        self._setup_slicing()
         self.power = SectorPowerModel([ORUPowerModel(t.power, t.radio) for t in self.tiers], st)
         self.dt_mini = self.cfg.env.decision_interval_s / self.cfg.env.n_mini
         self.slots_per_mini = np.array([self.dt_mini / t.radio.slot_s * t.radio.tdd_dl_fraction
@@ -97,6 +109,35 @@ class ORANSystemSimulator:
         self.mini_hooks = []
         self.reset(seed)
 
+    def _setup_slicing(self):
+        """Static per-tier PRB partition and per-UE slice membership."""
+        sl, st = self.cfg.slicing, self.sector_tier
+        self.K = len(SLICE_NAMES)
+        self.slice_names = SLICE_NAMES
+        self.slicing_enabled = bool(sl.enabled)
+        prb_share, ue_share = sl.resolved_prb_share(), sl.resolved_ue_share()
+        self.slice_prbs = np.stack([prb_counts(t.radio.n_prb, prb_share) for t in self.tiers])      # [tiers, K]
+        rbg = np.stack([slice_rbg_prbs(t.radio.n_prb, t.radio.rbg_size, self.B, c)
+                        for t, c in zip(self.tiers, self.slice_prbs)])                              # [tiers, K, B]
+        tot = rbg.sum(1, keepdims=True)
+        self.slice_rbg_frac = np.where(tot > 0, rbg / np.maximum(tot, 1), 0.0)[st]                  # [S, K, B]
+        n_prb = np.array([t.radio.n_prb for t in self.tiers])
+        self.slice_w = (self.slice_prbs / n_prb[:, None])[st]                                       # [S, K]
+        self.ue_slice = assign_slices(self.U, ue_share)
+        for k, name in enumerate(SLICE_NAMES):
+            if (self.ue_slice == k).any():
+                for t, tier in enumerate(self.tiers):
+                    if self.slice_prbs[t, k] == 0:
+                        raise ValueError(
+                            f"slice {name} has UEs but gets 0 of the {tier.radio.n_prb} PRBs of tier "
+                            f"{tier.name!r} (prb_share {prb_share[k]:g}); raise its prb_share or set its "
+                            f"ue_share to 0")
+        self.urllc_idx = np.where(self.ue_slice == URLLC)[0]
+        self.mmtc_mask = self.ue_slice == MMTC
+        self.embb_mask = self.ue_slice == EMBB
+        self.slot_s_sector = np.array([t.radio.slot_s for t in self.tiers])[st]
+        self.delay_budget_ue = np.where(self.mmtc_mask, sl.mmtc_delay_budget_s, self.cfg.traffic.delay_budget_s)
+
     # ------------------------------------------------------------------ #
     def reset(self, seed: Optional[int] = None, start_hour: Optional[float] = None):
         self.rng = np.random.default_rng(seed)
@@ -104,8 +145,10 @@ class ORANSystemSimulator:
         if start_hour is None:
             start_hour = self.rng.uniform(0, 24) if e.random_start else e.start_hour
         self.t = float(start_hour) * 3600.0
-        self.mob = TVCMobility(self.cfg.mobility, self.dep, self.U, self.rng, r)
-        self.traffic = FTP3Traffic(self.cfg.traffic, self.U, self.rng)
+        sl = self.cfg.slicing
+        self.mob = TVCMobility(self.cfg.mobility, self.dep, self.U, self.rng, r, t_s=self.t,
+                               static=self.mmtc_mask & sl.mmtc_static)
+        self.traffic = FTP3Traffic(self.cfg.traffic, self.U, self.rng, self.ue_slice, sl)
         self.chan = LargeScaleChannel(self.dep, [t.radio for t in self.tiers], self.U, self.rng)
         # O2I penetration is frequency dependent: one draw per tier carrier, shared indoor distance
         o2i = [o2i_loss_db(self.rng, self.U, t.radio.fc_ghz, self.mob.high_loss_bld, return_parts=True)
@@ -125,7 +168,10 @@ class ORANSystemSimulator:
         self.last_actions = np.zeros(S, int)        # commands in force (always-on sectors: 0)
         self.timer = np.zeros(S)
         self.sleep_level = np.zeros(S, int)         # SM level being entered / held / left (0 when on)
-        self.util = np.zeros(S)
+        self.util = np.zeros(S)                     # PRB utilisation of the last mini-period
+        self.util_slice = np.zeros((S, self.K))     # busy share of each slice's PRBs
+        self.fifo = PacketFIFO(self.urllc_idx.size, self.cfg.slicing.urllc_max_queue_pkts,
+                               self.cfg.slicing.urllc_packet_bits)
         self.state_age = np.zeros(S)
         self.streams = np.full(S, float(r.max_layers))
         self.mod_bits = np.full(S, 6.0)
@@ -264,7 +310,10 @@ class ORANSystemSimulator:
                    outage=0.0, qos=0.0, ho=0, busy=np.zeros(S), sleep_t=np.zeros(S),
                    occ=np.zeros((S, 6)), served_sec=np.zeros(S), blocked=0.0,
                    ho_mobility=0, ho_forced=0, ho_intra=0, ho_inter=0, ho_pingpong=0, rlf=0,
-                   reconnect=0, ho_out_sec=np.zeros(S, int), ho_in_sec=np.zeros(S, int))
+                   reconnect=0, ho_out_sec=np.zeros(S, int), ho_in_sec=np.zeros(S, int),
+                   dropped_ue=np.zeros(U), blocked_ue=np.zeros(U), busy_slice=np.zeros((S, self.K)),
+                   qos_slice=np.zeros(self.K), urllc_lat=[], mmtc_conn=0.0)
+        K, ui = self.K, self.urllc_idx
         # sleep commands: sectors put to sleep hand their UEs off first, then deactivate
         self._apply_actions(actions)
         self._sleep_handoff(acc)
@@ -296,15 +345,26 @@ class ORANSystemSimulator:
             n_files, bits = self.traffic.arrivals(self.t, dt, self.period_multiplier())
             acc["offered"] += bits
             acc["blocked"] += bits[~cov].sum()          # no connection -> session blocked
+            acc["blocked_ue"] += np.where(cov, 0.0, bits)
             n_files = np.where(cov, n_files, 0)
-            self.backlog += np.where(cov, bits, 0.0)
+            add = np.where(cov, bits, 0.0)
+            if ui.size:                                 # URLLC: per-packet FIFO, tail drop when full
+                k_in = n_files[ui]
+                ok = self.fifo.push(k_in, self.t)
+                lost = (k_in - ok) * self.fifo.L
+                add[ui] = ok * self.fifo.L
+                acc["dropped"] += lost.sum()
+                acc["dropped_ue"][ui] += lost
+            self.backlog += add
             demand_mask |= self.backlog > 0
 
             # ---------------- interference (load-coupled, per-RBG activity)
             on = self.on_air
-            act = np.where(on, np.maximum(self.util, cfg.power.signalling_load), 0.0)
-            self.act_last = act
-            mask = ((self.rng.random((S, B)) < act[:, None]) & self.rbg_valid).astype(float)
+            act_k = np.maximum(self.util_slice, cfg.power.signalling_load)          # [S, K]
+            # an RBG shared by slices is active with the PRB-weighted activity of its slices
+            act_rbg = np.where(on[:, None], (self.slice_rbg_frac * act_k[:, :, None]).sum(1), 0.0)
+            self.act_last = np.where(on, (self.slice_w * act_k).sum(1), 0.0)
+            mask = ((self.rng.random((S, B)) < act_rbg) & self.rbg_valid).astype(float)
             sidx = np.maximum(serv, 0)
             s_tier = self.sector_tier[sidx]
             # interference only from sectors on the serving carrier (tiers use separate spectrum)
@@ -337,6 +397,7 @@ class ORANSystemSimulator:
                 bits_slot, rank, mod = link_rates(rho[idx], mimo_eigs(H), r, self.prb_per_rbg[si],
                                                   overhead=self.overhead[si])
                 rates = bits_slot * self.slots_per_mini[si][:, None]
+                rates = rates * self.slice_rbg_frac[si, self.ue_slice[idx]]          # own slice's PRBs only
 
             # ---------------- available service time (an activating sector serves once awake)
             frac = np.clip(self.timer / dt, 0.0, 1.0)              # transition share of this mini-period
@@ -344,12 +405,18 @@ class ORANSystemSimulator:
             t_avail = np.where(on, np.where(waking, 1.0 - frac, 1.0), 0.0)
 
             # ---------------- PF scheduling
+            # ---------------- PF scheduling, independently per (sector, slice) = virtual sector s*K+k
             served = np.zeros(U)
-            busy = np.zeros(S)
+            busy_v = np.zeros(S * K)
+            trace = [] if ui.size else None
             if idx.size:
-                srv_i, busy, share = pf_schedule(serv[idx], rates, self.backlog[idx],
-                                                 self.pf_avg[idx], t_avail, S, self.rng,
-                                                 mini_s=dt, n_virtual=cfg.env.pf_virtual_slots)
+                serv_v = serv[idx] * K + self.ue_slice[idx]
+                vs, serv_c = np.unique(serv_v, return_inverse=True)      # only the populated virtual sectors
+                srv_i, busy_c, share = pf_schedule(serv_c, rates, self.backlog[idx], self.pf_avg[idx],
+                                                   t_avail[vs // K], vs.size, self.rng, mini_s=dt,
+                                                   n_virtual=cfg.env.pf_virtual_slots, trace=trace)
+                busy_v[vs] = busy_c
+                serv_v = serv_c                         # ServiceCurve indexes the trace by compact id
                 served[idx] = srv_i
                 w = np.maximum(srv_i, 1e-9)
                 num = np.bincount(serv[idx], weights=w, minlength=S)
@@ -359,22 +426,48 @@ class ORANSystemSimulator:
                 mod_u = (mod * vi).sum(1) / vi.sum(1)
                 self.mod_bits = np.where(num > 1e-6, np.bincount(serv[idx], weights=w * mod_u, minlength=S)
                                          / np.maximum(num, 1e-9), self.mod_bits)
-            busy = np.where(on, np.minimum(busy, t_avail), 0.0)
+            b_sl = np.where(on[:, None], np.minimum(busy_v.reshape(S, K), t_avail[:, None]), 0.0)   # [S, K]
+            util = (self.slice_w * b_sl).sum(1)                                     # PRB utilisation
             self.backlog -= served
+            if ui.size:                                 # URLLC packet delivery times -> latency
+                if idx.size:
+                    row_of = np.full(U, -1)
+                    row_of[idx] = np.arange(idx.size)
+                    curve = ServiceCurve(trace, serv_v)
+                else:
+                    row_of, curve = None, None
+                t0 = self.t
+
+                def done_time(rows, amount):
+                    u = ui[rows]
+                    sec = serv[u]
+                    # an activating sector serves after its transition: service starts at (1 - t_avail) dt
+                    return t0 + (1.0 - t_avail[sec] + curve.time_of(row_of[u], amount)) * dt
+
+                rows, lat = self.fifo.serve(served[ui], done_time)
+                if rows.size:   # at least one slot (TTI) on the serving carrier
+                    lat = np.maximum(lat, self.slot_s_sector[serv[ui[rows]]])
+                acc["urllc_lat"].append(lat)
+                self.backlog[ui] = self.fifo.backlog_bits()     # FIFO is the reference (no fp drift)
             beta = 1 - np.exp(-dt / 0.1)
             self.pf_avg = (1 - beta) * self.pf_avg + beta * served / dt
             over = np.maximum(self.backlog - cfg.traffic.max_buffer_bits, 0)
+            over[ui] = 0.0                              # URLLC: bounded by its packet queue
             acc["dropped"] += over.sum()
+            acc["dropped_ue"] += over
             self.backlog -= over
             acc["served"] += served
             acc["served_sec"] += np.bincount(serv[cov], weights=served[cov], minlength=S)
 
             # ---------------- energy integration (ON / DEACT -> SLEEP / SLEEP / ACT -> ON)
-            idle = np.where(on, np.maximum(t_avail - busy, 0.0), 0.0)   # fraction of dt
-            p_busy = pw.active(np.ones(S), self.streams, self.mod_bits)
+            # slices transmit concurrently: load = shares of the slices still busy (1 without slicing)
+            sig = cfg.power.signalling_load
+            e_busy, tx = sliced_busy_energy(
+                b_sl, self.slice_w, lambda ld: pw.active(np.maximum(ld, sig), self.streams, self.mod_bits))
+            idle = np.where(on, np.maximum(t_avail - tx, 0.0), 0.0)     # fraction of dt
             lvl = self.sleep_level
             P_tr_l, P_sm_l = P_tr[ar_s, lvl], P_sm[ar_s, lvl]
-            e_on = dt * (busy * p_busy + idle * P_idle)
+            e_on = dt * (e_busy + idle * P_idle)
             e_deact = dt * (frac * P_tr_l + (1 - frac) * P_sm_l)
             e_act = e_on + dt * frac * P_tr_l
             st = self.state
@@ -382,7 +475,8 @@ class ORANSystemSimulator:
                                [e_on, e_deact, dt * P_sm_l, e_act])
             sleep_t = np.select([st == DEACT, st == SLEEP], [(1 - frac) * dt, np.full(S, dt)], 0.0)
             acc["energy"] += energy
-            acc["busy"] += busy * dt
+            acc["busy"] += util * dt
+            acc["busy_slice"] += b_sl * dt
             acc["sleep_t"] += sleep_t
             occ_col = np.select([st == ON, st == DEACT, st == SLEEP], [0, 1, 1 + lvl], 5)
             acc["occ"] += np.eye(6)[occ_col] * dt     # on, deact, SM1, SM2, SM3, act
@@ -395,12 +489,18 @@ class ORANSystemSimulator:
             self.sleep_level = np.where(self.state == ON, 0, self.sleep_level)
             self.state_age += dt
 
-            self.util = busy
+            self.util = util
+            self.util_slice = b_sl
 
             # ---------------- QoS bookkeeping
             q_delay = np.where(self.backlog > 0, self.backlog / np.maximum(self.pf_avg, 1e3), 0.0)
-            viol = cov & (self.backlog > 0) & (q_delay > cfg.traffic.delay_budget_s)
+            viol = cov & (self.backlog > 0) & (q_delay > self.delay_budget_ue)
+            if ui.size:                                 # URLLC: head-of-line packet older than its budget
+                viol[ui] = cov[ui] & (self.fifo.hol_age(self.t + dt) > cfg.slicing.urllc_latency_budget_s)
             acc["qos"] += viol.mean()
+            n_sl = np.bincount(self.ue_slice, minlength=K)
+            acc["qos_slice"] += np.bincount(self.ue_slice, weights=viol, minlength=K) / np.maximum(n_sl, 1)
+            acc["mmtc_conn"] += float(cov[self.mmtc_mask].sum())
             acc["outage"] += (~cov).mean()
             self.t += dt
             for hook in self.mini_hooks:
@@ -411,7 +511,7 @@ class ORANSystemSimulator:
         p_sector = acc["energy"] / T
         p_total = p_sector.sum() + self.dep.n_sites * cfg.power.site_overhead_w
         tput = acc["served"] / T
-        dem = demand_mask & (self.serving >= 0)
+        dem = demand_mask & (self.serving >= 0) & self.embb_mask              # eMBB user throughput
         n_ue_sector = np.bincount(self.serving[self.serving >= 0], minlength=S)
         st, nt = self.sector_tier, self.n_tiers
         out = dict(
@@ -446,9 +546,46 @@ class ORANSystemSimulator:
             served_tier_bps=np.bincount(st, weights=acc["served_sec"] / T, minlength=nt),
             n_ue_tier=np.bincount(st, weights=n_ue_sector, minlength=nt),
         )
+        out.update(self._slice_kpis(acc, T, n))
         self.last = out
         self.step_count += 1
         return out
+
+    def _slice_kpis(self, acc, T, n) -> Dict:
+        """Per-slice KPIs of the step (arrays in slice order eMBB, URLLC, mMTC)."""
+        sl, K, S = self.cfg.slicing, self.K, self.S
+        ue_sl = self.ue_slice
+        by = lambda x: np.bincount(ue_sl, weights=x, minlength=K)       # noqa: E731
+        off = by(acc["offered"])
+        att = self.serving >= 0
+        lat = np.concatenate(acc["urllc_lat"]) if acc["urllc_lat"] else np.zeros(0)
+        ls = slice_stats(lat, sl.urllc_latency_budget_s)
+        hol = self.fifo.hol_age(self.t)
+        n_mmtc = int(self.mmtc_mask.sum())
+        conn = int((att & self.mmtc_mask).sum())
+        area_km2 = float(np.prod(self.dep.area_size)) / 1e6
+        n_ue_ss = np.zeros((S, K), int)
+        np.add.at(n_ue_ss, (self.serving[att], ue_sl[att]), 1)
+        return dict(
+            slicing_enabled=self.slicing_enabled,
+            n_ue_slice=np.bincount(ue_sl, minlength=K),
+            n_ue_slice_sector=n_ue_ss,                                     # attached UEs [S, K]
+            offered_slice_bps=off / T, served_slice_bps=by(acc["served"]) / T,
+            drop_frac_slice=by(acc["dropped_ue"]) / np.maximum(off, 1.0),
+            blocked_frac_slice=by(acc["blocked_ue"]) / np.maximum(off, 1.0),
+            qos_violation_frac_slice=acc["qos_slice"] / n,
+            util_slice_sector=acc["busy_slice"] / T,                       # busy share of each slice's PRBs
+            # URLLC: latency of the packets delivered in this step (NaN if none was delivered)
+            urllc_latency_mean_s=ls["mean"], urllc_latency_p50_s=ls["p50"], urllc_latency_p99_s=ls["p99"],
+            urllc_latency_max_s=ls["max"], urllc_latency_viol_frac=ls["viol"], urllc_pkts_delivered=ls["n"],
+            urllc_latency_samples_s=lat,
+            urllc_queued_pkts=int(self.fifo.cnt.sum()),
+            urllc_hol_delay_max_s=float(hol.max()) if hol.size else 0.0,
+            # mMTC: devices attached to a cell (RSRP >= rsrp_min on an on-air sector)
+            mmtc_devices=n_mmtc, mmtc_connected=conn, mmtc_connected_mean=acc["mmtc_conn"] / n,
+            mmtc_connected_frac=conn / n_mmtc if n_mmtc else float("nan"),
+            mmtc_connected_per_km2=conn / area_km2,
+        )
 
     # ------------------------------------------------------------------ #
     def sector_offered_bps(self) -> np.ndarray:

@@ -444,3 +444,60 @@ def test_hetnet_tier_sleep_powers_ordered():
         m = ORUPowerModel(t.power, t.radio)
         sp = [m.sleep_power[k] for k in (1, 2, 3, 4)]
         assert m.p_full > m.p_idle > sp[0] > sp[1] > sp[2] > sp[3] > 0, t.name
+
+
+# ---------------------------------------------------------------- mobility regressions
+def _in_comm(mob, name):
+    half = mob.cfg.periods[name].community_size_m / 2
+    return np.all(np.abs(mob.xy - mob.centers[name]) <= half + 1e-6, axis=1)
+
+
+@pytest.mark.parametrize("hour,period", [(3.0, "home"), (10.0, "work"), (12.0, "lunch"), (19.0, "evening")])
+def test_mobility_starts_in_the_period_of_the_start_hour(hour, period):
+    """Regression: UEs were always placed for 00:00 ("home"), whatever the episode's start hour."""
+    sim = ORANSystemSimulator(SimConfig.from_dict({**SMALL, "env": {**SMALL["env"], "start_hour": hour}}), seed=0)
+    assert sim.mob.period == period
+    local = sim.mob.mode == 0
+    assert local.mean() > 0.5
+    assert _in_comm(sim.mob, period)[local].mean() > 0.9
+
+
+def test_no_teleport_at_period_boundary():
+    """Regression: UEs mid local epoch were torus-wrapped into the new period's community (km jumps)."""
+    cfg = SimConfig.from_dict({**SMALL, "env": {**SMALL["env"], "warmup_s": 0, "start_hour": 8.99}})
+    sim = ORANSystemSimulator(cfg, seed=1)
+    mob = sim.mob
+    n = mob.n
+    mob.mode[:] = 0
+    mob.transit[:] = False
+    mob.moving[:] = True
+    mob.remaining[:] = 1e6
+    mob.speed[:] = 1.0
+    ang = np.random.default_rng(0).uniform(0, 2 * np.pi, n)
+    mob.heading[:] = np.stack([np.cos(ang), np.sin(ang)], 1)
+    mob.xy[:] = mob.comm
+    vmax = max(cfg.mobility.vehicle_speed_mps[1], cfg.mobility.pedestrian_speed_mps[1], 1.0)
+    dt, t = 0.1, 9.0 * 3600 - 0.5
+    for _ in range(20):                                    # crosses 09:00 (home -> work)
+        x0 = mob.xy.copy()
+        mob.step(t, dt)
+        t += dt
+        assert np.hypot(*(mob.xy - x0).T).max() <= vmax * dt + 1e-6
+    assert mob.period == "work"
+    assert mob.transit[~_in_comm(mob, "work")].all()       # walking / driving to the new community
+    # ...and each of them arrives inside it (area diagonal ~ 3 km at >= 0.5 m/s, still 09:xx-10:xx)
+    started = mob.transit.copy()
+    assert started.any()
+    pending = started.copy()
+    arrived = np.zeros(n, bool)
+    dt = 1.0
+    for _ in range(9000):
+        mob.step(t, dt)
+        t += dt
+        done = pending & ~mob.transit
+        arrived |= done & _in_comm(mob, "work")
+        pending &= mob.transit
+        if not pending.any():
+            break
+    assert mob.period == "work" and not pending.any()
+    assert np.array_equal(arrived, started)

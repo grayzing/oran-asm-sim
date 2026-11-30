@@ -149,7 +149,15 @@ class ORanASMEnv(Env):
                 "served_bps", "drop_frac", "blocked_frac", "outage_frac", "qos_violation_frac", "handovers",
                 "ho_mobility", "ho_forced", "ho_intra_site", "ho_inter_site", "ho_pingpong",
                 "ho_pingpong_frac", "rlf", "reconnects", "ho_rate_per_ue_s",
-                "ue_tput_mean_bps", "ue_tput_p5_bps", "sleep_frac", "backlog_bits")
+                "ue_tput_mean_bps", "ue_tput_p5_bps", "sleep_frac", "backlog_bits",
+                # RAN slicing (arrays in slice order eMBB, URLLC, mMTC; URLLC latency NaN if no packet
+                # was delivered in the step)
+                "slicing_enabled", "n_ue_slice", "offered_slice_bps", "served_slice_bps", "drop_frac_slice",
+                "qos_violation_frac_slice", "urllc_latency_mean_s", "urllc_latency_p50_s",
+                "urllc_latency_p99_s", "urllc_latency_max_s", "urllc_latency_viol_frac",
+                "urllc_pkts_delivered", "urllc_queued_pkts", "urllc_hol_delay_max_s",
+                "mmtc_devices", "mmtc_connected", "mmtc_connected_mean", "mmtc_connected_frac",
+                "mmtc_connected_per_km2")
         return {k: m[k] for k in keys if k in m}
 
     def render(self):

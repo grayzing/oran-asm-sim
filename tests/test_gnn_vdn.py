@@ -263,3 +263,34 @@ def test_graph_variants_train_and_execute(ray_local, tmp_path, variant):
     algo2.stop()
     ma = ORanASMGraphEnv(env_cfg)
     assert len(run_policy(ma.core, DRQNPolicy(mod, ma), 3, seed=1)) == 3
+
+
+def test_replay_agent_order_is_numeric_beyond_ten_agents():
+    """Regression: agents were ordered by string sort (oru_0, oru_1, oru_10, ...), while nbr_idx holds env
+    indices, so for N > 10 training gathered the wrong neighbours. Training (replay -> forward_joint) must
+    compute the same Q-values as acting on the per-agent observations."""
+    N, T = 12, 3
+    ids = [f"oru_{i}" for i in range(N)]
+    nbr = np.array([[(i + 1) % N, (i + 5) % N] if i % 4 else [(i + 3) % N, -1] for i in range(N)])
+    sp = gym.spaces.Box(-99, 99, (LAY.obs_dim,), np.float32)
+    eps = MultiAgentEpisode(observation_space={a: sp for a in ids},
+                            action_space={a: gym.spaces.MultiDiscrete([5] * 3) for a in ids})
+    torch.manual_seed(0)
+    frames = [_rand_compact(N) for _ in range(T + 1)]
+    ob = [_acting_obs(f, nbr).numpy() for f in frames]
+    eps.add_env_reset(observations={a: ob[0][i] for i, a in enumerate(ids)})
+    for t in range(T):
+        eps.add_env_step({a: ob[t + 1][i] for i, a in enumerate(ids)}, {a: np.array([0] * 3) for a in ids},
+                         {a: float(i) for i, a in enumerate(ids)}, truncateds={"__all__": t == T - 1})
+    buf = JointEpisodeReplayBuffer(seed=0, obs_layout=LAY.to_dict())
+    buf.add([eps])
+    s = buf.sample(1, seq_len=T)
+    assert np.array_equal(s["nbr_idx"][0], nbr)
+    assert np.allclose(s["agent_rewards"][0, 0], np.arange(N))                 # env order on the agent axis
+    assert np.allclose(s["obs"][0], torch.stack(frames).numpy())
+
+    m = _module()
+    with torch.no_grad():
+        q_train = m.net.forward_joint(torch.as_tensor(s["obs"]), torch.as_tensor(s["nbr_idx"]))[0]   # [T+1,N,H,A]
+        q_act, _ = m.net(torch.as_tensor(np.stack(ob, 1)))                                         # [N,T+1,H,A]
+    assert torch.allclose(q_train, q_act.transpose(0, 1), atol=1e-5)

@@ -1,0 +1,874 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>O-RU Sim Visualizer</title>
+<style>
+:root {
+  --bg: #0e1116; --panel: #161b22; --panel2: #1c232c; --line: #2a323d; --text: #d6dde6;
+  --muted: #8a96a6; --accent: #5aa9ff; --warn: #e0a03a; --bad: #ef5b5b; --good: #3fb68b;
+  --map-bg: #0b0e12; --area: #12171e;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+#app { display: grid; grid-template-columns: 1fr 380px; height: 100vh; }
+#mapwrap { position: relative; overflow: hidden; background: var(--map-bg); cursor: crosshair; }
+#map { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#hover { display: none; position: absolute; left: 8px; bottom: 8px; background: rgba(14,17,22,.88); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 8px; font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  pointer-events: none; white-space: pre; min-width: 220px; }
+#legend { position: absolute; right: 8px; bottom: 8px; background: rgba(14,17,22,.88); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 8px; font-size: 11px; pointer-events: none; max-width: 260px; }
+#legend .row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+#legend .sw { width: 12px; height: 12px; border-radius: 2px; flex: none; }
+#legend .grad { height: 10px; width: 180px; border-radius: 2px; }
+#legend .ticks { display: flex; justify-content: space-between; width: 180px; color: var(--muted); }
+#busy { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); background: var(--panel2);
+  border: 1px solid var(--line); border-radius: 12px; padding: 3px 12px; display: none; }
+#err { position: absolute; top: 8px; left: 8px; right: 8px; background: #3a1717; border: 1px solid var(--bad);
+  border-radius: 6px; padding: 6px 10px; display: none; white-space: pre-wrap; }
+#side { background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; }
+section { border-bottom: 1px solid var(--line); padding: 10px 12px; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px;
+  font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+h1 { font-size: 14px; margin: 0 0 4px; }
+.muted { color: var(--muted); }
+.row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 4px 0; }
+button, select, input { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line);
+  border-radius: 5px; padding: 4px 8px; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: #1f4d80; border-color: #2c6db3; }
+button.on { background: #1f4d80; border-color: var(--accent); }
+input[type=number] { width: 64px; }
+label.chk { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; }
+.kv { display: flex; justify-content: space-between; gap: 8px; }
+.kv b { font-weight: 500; font-variant-numeric: tabular-nums; }
+.clock { font: 600 20px/1.2 ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; }
+canvas.chart { width: 100%; height: 70px; display: block; background: var(--panel2); border-radius: 4px; margin: 2px 0 6px; }
+.chartlbl { display: flex; justify-content: space-between; font-size: 11px; }
+.chartlbl span i { display: inline-block; width: 10px; height: 2px; vertical-align: middle; margin-right: 3px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 2px 4px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--muted); font-weight: 500; }
+tr.click { cursor: pointer; } tr.click:hover td { background: var(--panel2); }
+tr.hl td { background: #1d2f45; }
+.pill { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 11px; border: 1px solid var(--line); }
+.cmdbtns button { padding: 1px 6px; font-size: 11px; }
+.ok { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+kbd { font: 10px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="mapwrap">
+    <canvas id="map"></canvas>
+    <div id="hover"></div>
+    <div id="legend"></div>
+    <div id="busy">working…</div>
+    <div id="err"></div>
+  </div>
+  <div id="side">
+    <section>
+      <h1>O-RU sleep-mode simulator</h1>
+      <div class="muted" id="scen"></div>
+    </section>
+
+    <section>
+      <div class="row" style="justify-content:space-between">
+        <div><div class="clock" id="clock">--:--:--</div><div class="muted" id="stepinfo"></div></div>
+        <div style="text-align:right"><div id="period" class="pill"></div><div class="muted" id="steptime"></div></div>
+      </div>
+      <div class="row">
+        <button class="primary" id="bStep" title="Step once (Space)">Step</button>
+        <button id="bStepN" title="Step N (Shift+Space)">Step ×<span id="nLbl">10</span></button>
+        <button id="bPlay" title="Play / pause (P)">▶ Play</button>
+        <label class="muted">N <input type="number" id="nSteps" value="10" min="1" max="3600"></label>
+      </div>
+      <div class="row">
+        <label class="muted">Policy</label>
+        <select id="policy" style="flex:1"></select>
+      </div>
+      <div class="row">
+        <label class="muted">Seed <input type="number" id="seed" value="0"></label>
+        <label class="muted">Hour <input type="number" id="hour" value="8" step="0.5" min="0" max="24"></label>
+        <button id="bReset">Reset</button>
+      </div>
+      <div class="muted" style="margin-top:4px"><kbd>Space</kbd> step · <kbd>⇧Space</kbd> ×N · <kbd>P</kbd> play ·
+        <kbd>F</kbd> fit · <kbd>Esc</kbd> deselect · <kbd>0</kbd>–<kbd>3</kbd> command selected sector(s)</div>
+    </section>
+
+    <section>
+      <h2>Inspector</h2>
+      <div id="insp" class="muted">Click a site/sector or a UE on the map.</div>
+    </section>
+
+    <section>
+      <h2>Layers</h2>
+      <div class="grid2">
+        <label class="chk"><input type="checkbox" id="lBld" checked> Building heights</label>
+        <label class="chk"><input type="checkbox" id="lFoot"> Source footprints</label>
+        <label class="chk"><input type="checkbox" id="lCov"> LOS coverage</label>
+        <label class="chk"><input type="checkbox" id="lVis" checked> Selected viewshed</label>
+        <label class="chk"><input type="checkbox" id="lSec" checked> Sectors</label>
+        <label class="chk"><input type="checkbox" id="lLines" checked> UE→site links</label>
+        <label class="chk"><input type="checkbox" id="lUE" checked> UEs</label>
+        <label class="chk"><input type="checkbox" id="lPOI"> POIs</label>
+        <label class="chk"><input type="checkbox" id="lLbl"> Site ids</label>
+        <label class="chk"><input type="checkbox" id="lMacro" checked> Show macro tier</label>
+      </div>
+      <div class="row"><label class="muted" style="width:92px">Coverage tier</label><select id="covTier" style="flex:1"></select></div>
+      <div class="row"><label class="muted" style="width:92px">Sector colour</label>
+        <select id="secMode" style="flex:1">
+          <option value="state">cell state</option><option value="cmd">command</option>
+          <option value="util">utilisation (busy frac)</option><option value="n_ue">attached UEs</option>
+          <option value="offered">offered load</option><option value="served">served throughput</option>
+          <option value="load">offered / served</option>
+          <option value="power">power</option><option value="sinr">mean UE SINR</option>
+        </select></div>
+      <div class="row"><label class="muted" style="width:92px">UE colour</label>
+        <select id="ueMode" style="flex:1">
+          <option value="site">serving site</option><option value="los">LOS to serving / indoor</option>
+          <option value="served">throughput</option><option value="offered">offered</option>
+          <option value="backlog">backlog</option><option value="sinr">wideband SINR</option>
+          <option value="slice">RAN slice</option>
+        </select></div>
+    </section>
+
+    <section>
+      <h2>Network KPIs <span class="muted" id="rew"></span></h2>
+      <div class="grid2" id="kpis"></div>
+    </section>
+
+    <section>
+      <h2>History <button id="bClear" style="padding:0 6px;font-size:10px">clear</button></h2>
+      <div class="chartlbl"><span><i style="background:#5aa9ff"></i>total power</span><span><i style="background:#e0a03a"></i>mmWave tier</span><span class="muted" id="cP"></span></div>
+      <canvas class="chart" id="chP"></canvas>
+      <div class="chartlbl"><span><i style="background:#9b8cff"></i>offered</span><span><i style="background:#3fb68b"></i>served</span><span class="muted" id="cT"></span></div>
+      <canvas class="chart" id="chT"></canvas>
+      <div class="chartlbl"><span><i style="background:#ef5b5b"></i>QoS viol.</span><span><i style="background:#e0a03a"></i>outage</span><span><i style="background:#5aa9ff"></i>sleep frac</span><span class="muted" id="cQ"></span></div>
+      <canvas class="chart" id="chQ"></canvas>
+    </section>
+
+    <section>
+      <h2>Busiest sectors <select id="topBy" style="font-size:11px;padding:1px 4px">
+        <option value="util">by utilisation</option><option value="offered">by offered</option>
+        <option value="n_ue">by UEs</option><option value="backlog">by backlog</option></select></h2>
+      <div id="top"></div>
+    </section>
+
+    <section>
+      <h2>Geometry</h2>
+      <div id="geo"></div>
+      <canvas class="chart" id="chPl" style="display:none"></canvas>
+    </section>
+  </div>
+</div>
+
+<script>
+"use strict";
+// ------------------------------------------------------------------ utilities
+const $ = id => document.getElementById(id);
+const fmtBps = v => v == null ? "–" : v >= 1e9 ? (v/1e9).toFixed(2)+" Gb/s" : v >= 1e6 ? (v/1e6).toFixed(1)+" Mb/s" : v >= 1e3 ? (v/1e3).toFixed(0)+" kb/s" : v.toFixed(0)+" b/s";
+const fmtW = v => v == null ? "–" : v >= 1e3 ? (v/1e3).toFixed(2)+" kW" : v.toFixed(0)+" W";
+const fmtBits = v => v >= 8e6 ? (v/8e6).toFixed(1)+" MB" : v >= 8e3 ? (v/8e3).toFixed(0)+" kB" : v.toFixed(0)+" b";
+const pct = v => v == null ? "–" : (100*v).toFixed(v < 0.1 ? 2 : 1)+" %";
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const b64bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const LVL = ["ACTIVE", "SM1", "SM2", "SM3"];
+const CMD_COL = ["#3fb68b", "#7fb2e5", "#4a7fc4", "#2b4c8a"];
+const STATE_COL = { on: "#3fb68b", deact: "#e0a03a", act: "#f07b3f" };
+const VIRIDIS = [[68,1,84],[72,40,120],[62,74,137],[49,104,142],[38,130,142],[31,158,137],[53,183,121],[110,206,88],[181,222,43],[253,231,37]];
+function ramp(t, stops = VIRIDIS) {
+  t = clamp(isFinite(t) ? t : 0, 0, 1) * (stops.length - 1);
+  const i = Math.min(Math.floor(t), stops.length - 2), f = t - i, a = stops[i], b = stops[i+1];
+  return [a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f, a[2]+(b[2]-a[2])*f];
+}
+const rgb = (c, a = 1) => `rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;
+const rampCss = (stops = VIRIDIS) => "linear-gradient(90deg," + stops.map((c, i) => `${rgb(c)} ${100*i/(stops.length-1)}%`).join(",") + ")";
+const siteColor = i => `hsl(${(i * 137.508) % 360} 70% 62%)`;
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+  if (!r.ok || j.error) { showErr(j.error || `HTTP ${r.status}`); throw new Error(j.error); }
+  $("err").style.display = "none";
+  return j;
+}
+function showErr(msg) { const e = $("err"); e.textContent = msg; e.style.display = "block"; setTimeout(() => e.style.display = "none", 8000); }
+let busyN = 0;
+async function busy(fn) { busyN++; $("busy").style.display = "block"; try { return await fn(); } finally { if (--busyN === 0) $("busy").style.display = "none"; } }
+
+// ------------------------------------------------------------------ state
+let ST = null, S = null;           // static, dynamic state
+let hist = [], episode = -1;
+let sel = null;                     // {kind:'site', id, sector} | {kind:'ue', id}
+let selSite = null, selUE = null, losChk = null;
+let footprints = null, footPath = null;
+let playing = false;
+const view = { cx: 0, cy: 0, s: 0.2 };   // centre (m) and scale (px per m)
+const cv = $("map"), ctx = cv.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+let bldImg = null, covImgs = {}, visImg = null, Hq = null, COV = [];
+
+// ------------------------------------------------------------------ setup
+async function init() {
+  ST = await busy(() => api("/api/static"));
+  const a0 = ST.area_min, a1 = ST.area_max;
+  $("scen").innerHTML = `${ST.n_sites} sites · ${ST.n_sectors} sectors · ${ST.n_ues} UEs · tiers: ${ST.tier_names.join(", ")}<br>` +
+    `layout <b>${ST.layout}</b> · LOS <b>${ST.los_model}</b> · buildings <b class="${ST.buildings_source === "synthetic" ? "warn" : ""}">${ST.buildings_source}</b>` +
+    (ST.buildings_path ? `<br><span title="${ST.buildings_path}">${ST.buildings_path.split("/").pop()}</span>` : "");
+  for (const p of ST.policies) $("policy").add(new Option(p, p));
+  ST.coverage?.forEach((c, i) => $("covTier").add(new Option(`${c.name} (max ${c.max} sites/cell)`, i)));
+  $("covTier").add(new Option("all tiers", "all"));
+  if (!ST.coverage) { $("lCov").disabled = true; $("covTier").disabled = true; }
+  if (!ST.buildings_path) $("lFoot").disabled = true;
+  if (ST.raster) {
+    const r = ST.raster;
+    Hq = b64bytes(r.h_b64);
+    bldImg = makeImg(r.nc, r.nr, (i, px) => {
+      const q = Hq[i]; if (!q) return false;
+      const c = ramp(Math.sqrt(q / 255), SLATE); px[0] = c[0]; px[1] = c[1]; px[2] = c[2]; px[3] = 235; return true;
+    });
+    COV = (ST.coverage || []).map(c => b64bytes(c.b64));
+  }
+  fillGeo();
+  fit();
+  bindUI();
+  applyState(await busy(() => api("/api/state")));
+}
+
+function makeImg(nc, nr, fn) {
+  const c = document.createElement("canvas"); c.width = nc; c.height = nr;
+  const g = c.getContext("2d"), im = g.createImageData(nc, nr), d = im.data, px = [0, 0, 0, 0];
+  for (let i = 0, n = nc * nr; i < n; i++) {
+    if (fn(i, px)) { const o = i * 4; d[o] = px[0]; d[o+1] = px[1]; d[o+2] = px[2]; d[o+3] = px[3]; }
+  }
+  g.putImageData(im, 0, 0);
+  return c;
+}
+
+function covImg(key) {
+  if (covImgs[key]) return covImgs[key];
+  const r = ST.raster, n = r.nc * r.nr;
+  let cnt, mx;
+  if (key === "all") { cnt = new Uint16Array(n); COV.forEach(a => { for (let i = 0; i < n; i++) cnt[i] += a[i]; }); mx = ST.coverage.reduce((s, c) => s + c.max, 0); }
+  else { cnt = COV[+key]; mx = ST.coverage[+key].max; }
+  const cap = Math.max(1, Math.min(mx, 8));
+  return covImgs[key] = makeImg(r.nc, r.nr, (i, px) => {
+    if (Hq[i]) return false;
+    if (!cnt[i]) { px[0] = 239; px[1] = 60; px[2] = 60; px[3] = 150; return true; }
+    const c = ramp(clamp(cnt[i] / cap, 0, 1) * 0.85 + 0.15, MAGMA); px[0] = c[0]; px[1] = c[1]; px[2] = c[2]; px[3] = 170; return true;
+  });
+}
+const SLATE = [[46,54,68],[92,104,124],[150,162,182],[214,222,234]];
+const MAGMA = [[20,14,54],[59,15,112],[100,26,128],[140,41,129],[180,54,122],[222,73,104],[247,112,92],[254,159,109],[254,207,146],[252,253,191]];
+
+function fillGeo() {
+  const r = ST.raster, g = [];
+  if (r) {
+    g.push(kv("buildings rasterised", r.n_buildings), kv("raster", `${r.nc}×${r.nr} @ ${r.res} m`),
+           kv("max height", r.hmax.toFixed(0) + " m"), kv("outdoor (service area)", pct(r.outdoor_frac)));
+  } else g.push(`<div class="muted">no building raster (${ST.los_model} LOS)</div>`);
+  (ST.coverage || []).forEach(c => g.push(kv(`SA with LOS to ≥1 ${c.name}`, pct(c.seen_frac))));
+  if (ST.placement) g.push(kv("placement candidates", ST.placement.n_candidates), kv("greedy picks", ST.placement.curve.length));
+  $("geo").innerHTML = `<div class="grid2" style="grid-template-columns:1fr">${g.join("")}</div>`;
+  if (ST.placement && ST.placement.curve.length) {
+    $("chPl").style.display = "block";
+    requestAnimationFrame(() => drawChart($("chPl"), [{ y: ST.placement.curve, c: "#5aa9ff" }], 0, 1, "greedy SA coverage"));
+  }
+}
+const kv = (k, v, cls = "") => `<div class="kv"><span class="muted">${k}</span><b class="${cls}">${v}</b></div>`;
+
+// ------------------------------------------------------------------ view transforms
+const sx = x => (x - view.cx) * view.s + W / 2;
+const sy = y => H / 2 - (y - view.cy) * view.s;
+const wx = px => (px - W / 2) / view.s + view.cx;
+const wy = py => (H / 2 - py) / view.s + view.cy;
+function fit() {
+  const a0 = ST.area_min, a1 = ST.area_max;
+  view.cx = (a0[0] + a1[0]) / 2; view.cy = (a0[1] + a1[1]) / 2;
+  view.s = 0.94 * Math.min(W / (a1[0] - a0[0]), H / (a1[1] - a0[1])) || 0.2;
+  draw();
+}
+function resize() {
+  const r = $("mapwrap").getBoundingClientRect(); DPR = window.devicePixelRatio || 1;
+  const first = !W; W = r.width; H = r.height; cv.width = W * DPR; cv.height = H * DPR;
+  if (first && ST) fit(); else draw();
+}
+new ResizeObserver(resize).observe($("mapwrap"));
+
+// ------------------------------------------------------------------ drawing
+let raf = 0;
+function draw() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); }
+function worldTx() { ctx.setTransform(DPR * view.s, 0, 0, -DPR * view.s, DPR * (W / 2 - view.cx * view.s), DPR * (H / 2 + view.cy * view.s)); }
+function screenTx() { ctx.setTransform(DPR, 0, 0, DPR, 0, 0); }
+
+function render() {
+  if (!ST) return;
+  screenTx(); ctx.clearRect(0, 0, W, H);
+  const a0 = ST.area_min, a1 = ST.area_max;
+  ctx.fillStyle = getComputedStyle(document.body).getPropertyValue("--area");
+  ctx.fillRect(sx(a0[0]), sy(a1[1]), (a1[0] - a0[0]) * view.s, (a1[1] - a0[1]) * view.s);
+  const r = ST.raster;
+  if (r) {
+    worldTx(); ctx.imageSmoothingEnabled = false;
+    const gw = r.nc * r.res, gh = r.nr * r.res;
+    // the image's first row is the southern-most raster row; the flipped world transform puts it at the bottom
+    if ($("lBld").checked && bldImg) ctx.drawImage(bldImg, r.origin[0], r.origin[1], gw, gh);
+    if ($("lCov").checked && ST.coverage) ctx.drawImage(covImg($("covTier").value), r.origin[0], r.origin[1], gw, gh);
+    if ($("lVis").checked && visImg) ctx.drawImage(visImg, r.origin[0], r.origin[1], gw, gh);
+    if ($("lFoot").checked && footPath) {
+      ctx.lineWidth = 1 / view.s; ctx.strokeStyle = "rgba(255,255,255,.75)"; ctx.stroke(footPath);
+    }
+    screenTx();
+  }
+  ctx.setLineDash([5, 4]); ctx.strokeStyle = "#5b6676"; ctx.lineWidth = 1;
+  ctx.strokeRect(sx(a0[0]), sy(a1[1]), (a1[0] - a0[0]) * view.s, (a1[1] - a0[1]) * view.s);
+  if (ST.polygon) { ctx.beginPath(); for (let i = 0; i < ST.polygon.length; i++) { const p = ST.polygon[i]; i ? ctx.lineTo(sx(p[0]), sy(p[1])) : ctx.moveTo(sx(p[0]), sy(p[1])); } ctx.closePath(); ctx.stroke(); }
+  ctx.setLineDash([]);
+  if (S) {
+    if ($("lLines").checked) drawLinks();
+    if ($("lSec").checked) drawSectors();
+    if ($("lUE").checked) drawUEs();
+  }
+  if (losChk) drawLosCheck();
+  if (selUE) drawUEDetail();
+  if ($("lPOI").checked) drawPOIs();
+  if ($("lLbl").checked) drawSiteLabels();
+  drawScaleBar();
+}
+
+function siteVisible(i) { return $("lMacro").checked || ST.sites.tier[i] !== 0 || ST.tier_names.length === 1; }
+function secRadius(sec) {
+  const macro = ST.sectors.ctrl[sec] === 0 && ST.tier_names.length > 1;
+  return macro ? clamp(220 * view.s, 16, 70) : clamp(60 * view.s, 7, 30);
+}
+
+function secValue(mode, s) {
+  const d = S.sectors;
+  switch (mode) {
+    case "util": return d.util[s];
+    case "n_ue": return d.n_ue[s];
+    case "offered": return d.offered[s];
+    case "served": return d.served[s];
+    case "load": return d.served[s] > 0 ? d.offered[s] / d.served[s] : (d.offered[s] > 0 ? 2 : 0);
+    case "power": return d.power[s];
+    case "sinr": return d.sinr[s];
+  }
+}
+let secRange = [0, 1];
+function secColor(s) {
+  const d = S.sectors, mode = $("secMode").value;
+  if (mode === "state") {
+    const st = d.state[s];
+    if (st === 0) return STATE_COL.on;
+    if (st === 1) return STATE_COL.deact;
+    if (st === 3) return STATE_COL.act;
+    return CMD_COL[d.level[s]];
+  }
+  if (mode === "cmd") return CMD_COL[d.cmd[s]];
+  const v = secValue(mode, s);
+  return rgb(ramp((v - secRange[0]) / (secRange[1] - secRange[0] || 1)));
+}
+function computeSecRange() {
+  const mode = $("secMode").value;
+  if (["state", "cmd"].includes(mode)) return;
+  if (mode === "util") { secRange = [0, 1]; return; }
+  if (mode === "sinr") { secRange = [-10, 30]; return; }
+  if (mode === "load") { secRange = [0, 2]; return; }
+  let mx = 0; for (let s = 0; s < ST.n_sectors; s++) if (siteVisible(ST.sectors.site[s])) mx = Math.max(mx, secValue(mode, s));
+  secRange = [0, mx || 1];
+}
+
+function drawSectors() {
+  computeSecRange();
+  const order = [...Array(ST.n_sectors).keys()].sort((a, b) => ST.sectors.ctrl[a] - ST.sectors.ctrl[b]);
+  const selSecs = sel?.kind === "site" ? new Set(ST.sectors.site.map((x, s) => x === sel.id ? s : -1).filter(s => s >= 0)) : null;
+  for (const s of order) {
+    const site = ST.sectors.site[s];
+    if (!siteVisible(site)) continue;
+    const x = sx(ST.sites.x[site]), y = sy(ST.sites.y[site]), R = secRadius(s);
+    const az = -ST.sectors.az[s] * Math.PI / 180, half = 55 * Math.PI / 180;
+    const macro = ST.sectors.ctrl[s] === 0 && ST.tier_names.length > 1;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.arc(x, y, R, az - half, az + half); ctx.closePath();
+    ctx.globalAlpha = macro ? 0.35 : 0.9;
+    ctx.fillStyle = secColor(s); ctx.fill();
+    ctx.globalAlpha = 1;
+    const isSel = selSecs && selSecs.has(s) && (sel.sector == null || sel.sector === s);
+    ctx.lineWidth = isSel ? 2 : 0.7; ctx.strokeStyle = isSel ? "#fff" : "rgba(0,0,0,.6)"; ctx.stroke();
+  }
+  for (let i = 0; i < ST.n_sites; i++) {
+    if (!siteVisible(i)) continue;
+    const x = sx(ST.sites.x[i]), y = sy(ST.sites.y[i]), macro = ST.sites.tier[i] === 0 && ST.tier_names.length > 1;
+    ctx.beginPath(); ctx.arc(x, y, macro ? 4 : 2.2, 0, 7);
+    ctx.fillStyle = macro ? "#ffd166" : "#fff"; ctx.fill();
+    if (sel?.kind === "site" && sel.id === i) { ctx.beginPath(); ctx.arc(x, y, secRadius(i * 3) + 4, 0, 7); ctx.strokeStyle = "#fff"; ctx.lineWidth = 1; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]); }
+  }
+}
+
+function drawLinks() {
+  const u = S.ues, n = u.x.length, ss = ST.sectors.site;
+  const focus = sel?.kind === "site" ? sel.id : null;
+  const groups = new Map();
+  for (let i = 0; i < n; i++) {
+    const s = u.serving[i]; if (s < 0) continue;
+    const site = ss[s]; if (!siteVisible(site)) continue;
+    if (focus != null && site !== focus) continue;
+    if (sel?.kind === "site" && sel.sector != null && s !== sel.sector) continue;
+    if (!groups.has(site)) groups.set(site, []);
+    groups.get(site).push(i);
+  }
+  ctx.lineWidth = focus != null ? 1.2 : 0.6;
+  for (const [site, ues] of groups) {
+    const x0 = sx(ST.sites.x[site]), y0 = sy(ST.sites.y[site]);
+    ctx.strokeStyle = siteColor(site); ctx.globalAlpha = focus != null ? 0.85 : 0.28;
+    ctx.beginPath();
+    for (const i of ues) { ctx.moveTo(x0, y0); ctx.lineTo(sx(u.x[i]), sy(u.y[i])); }
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+const fmtMs = v => v == null ? "–" : (v * 1e3).toFixed(v < 0.01 ? 3 : 1) + " ms";
+function ueValue(mode, i) {
+  const u = S.ues;
+  switch (mode) {
+    case "served": return u.served[i]; case "offered": return u.offered[i];
+    case "backlog": return u.backlog[i]; case "sinr": return u.sinr[i];
+  }
+}
+const SLICE_COL = ["#5aa9ff", "#ef5b5b", "#3fb68b"];   // eMBB, URLLC, mMTC
+function ueStyle(mode, i) {
+  const u = S.ues;
+  if (mode === "site") return u.serving[i] >= 0 ? siteColor(ST.sectors.site[u.serving[i]]) : "#ef5b5b";
+  if (mode === "los") { const f = u.flags[i]; return (f & 1) ? (f & 2 ? "#9fd8ff" : "#7a6cff") : (f & 2 ? "#3fb68b" : "#e0a03a"); }
+  if (mode === "sinr") return rgb(ramp((u.sinr[i] + 10) / 40));
+  if (mode === "slice") return SLICE_COL[u.slice[i]];
+  const v = ueValue(mode, i);
+  return v > 0 ? rgb(ramp((Math.log10(v) - 4) / 5)) : "rgba(120,130,140,.5)";
+}
+function drawUEs() {
+  const u = S.ues, n = u.x.length, mode = $("ueMode").value;
+  const focus = sel?.kind === "site" ? sel.id : null;
+  const r = clamp(view.s * 4, 1.6, 3.5);
+  for (let i = 0; i < n; i++) {
+    const x = sx(u.x[i]), y = sy(u.y[i]);
+    if (x < -5 || y < -5 || x > W + 5 || y > H + 5) continue;
+    const s = u.serving[i];
+    if (s < 0) {   // outage
+      ctx.strokeStyle = "#ef5b5b"; ctx.lineWidth = 1.4; ctx.beginPath();
+      ctx.moveTo(x - 3, y - 3); ctx.lineTo(x + 3, y + 3); ctx.moveTo(x + 3, y - 3); ctx.lineTo(x - 3, y + 3); ctx.stroke(); continue;
+    }
+    const dim = focus != null && ST.sectors.site[s] !== focus;
+    ctx.globalAlpha = dim ? 0.18 : 1;
+    ctx.fillStyle = ueStyle(mode, i);
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    if (u.flags[i] & 4) { ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = 0.8; ctx.stroke(); }  // in car
+  }
+  ctx.globalAlpha = 1;
+  if (selUE) {
+    const i = selUE.ue, x = sx(u.x[i]), y = sy(u.y[i]);
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 7, 0, 7); ctx.stroke();
+  }
+}
+
+function drawUEDetail() {
+  const d = selUE, u = S.ues, i = d.ue, x = sx(u.x[i]), y = sy(u.y[i]);
+  for (const c of d.candidates) {
+    if (!siteVisible(c.site) && c.sector !== d.serving) continue;
+    const X = sx(ST.sites.x[c.site]), Y = sy(ST.sites.y[c.site]);
+    const srv = c.sector === u.serving[i];
+    ctx.setLineDash(c.los ? [] : [5, 4]);
+    ctx.strokeStyle = srv ? "#ffffff" : c.los ? "rgba(63,182,139,.8)" : "rgba(239,91,91,.7)";
+    ctx.lineWidth = srv ? 2.5 : 1.2;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(X, Y); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  if (d.los_cell && d.indoor) {   // nearest outdoor (facade) cell whose LOS state the indoor UE inherits
+    const X = sx(d.los_cell.x), Y = sy(d.los_cell.y);
+    ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(X, Y); ctx.stroke();
+    ctx.strokeRect(X - 4, Y - 4, 8, 8);
+  }
+}
+
+function drawLosCheck() {
+  const m = losChk.mismatches;
+  for (let k = 0; k < m.x.length; k++) {
+    const x = sx(m.x[k]), y = sy(m.y[k]);
+    ctx.fillStyle = m.vis[k] ? "#ff4fd8" : "#ffb020";
+    ctx.fillRect(x - 2.5, y - 2.5, 5, 5);
+  }
+}
+
+function drawPOIs() {
+  ctx.font = "11px system-ui"; ctx.textBaseline = "middle";
+  for (const p of ST.pois) {
+    const x = sx(p.x), y = sy(p.y);
+    ctx.fillStyle = "#ef5b5b"; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 7); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.strokeStyle = "rgba(0,0,0,.8)"; ctx.lineWidth = 3;
+    ctx.strokeText(p.name, x + 6, y); ctx.fillText(p.name, x + 6, y);
+  }
+}
+function drawSiteLabels() {
+  ctx.font = "10px ui-monospace, monospace"; ctx.textBaseline = "bottom";
+  for (let i = 0; i < ST.n_sites; i++) {
+    if (!siteVisible(i)) continue;
+    const x = sx(ST.sites.x[i]) + 4, y = sy(ST.sites.y[i]) - 3;
+    ctx.strokeStyle = "rgba(0,0,0,.85)"; ctx.lineWidth = 3; ctx.strokeText(i, x, y);
+    ctx.fillStyle = ST.sites.tier[i] === 0 && ST.tier_names.length > 1 ? "#ffd166" : "#fff"; ctx.fillText(i, x, y);
+  }
+}
+function drawScaleBar() {
+  const target = 120 / view.s, p = Math.pow(10, Math.floor(Math.log10(target)));
+  const m = [1, 2, 5, 10].map(k => k * p).filter(v => v <= target).pop() || p;
+  const px = m * view.s, x0 = 12, y0 = 14;
+  ctx.strokeStyle = "#cfd6df"; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.moveTo(x0, y0); ctx.lineTo(x0 + px, y0); ctx.moveTo(x0, y0 - 4); ctx.lineTo(x0, y0 + 4); ctx.moveTo(x0 + px, y0 - 4); ctx.lineTo(x0 + px, y0 + 4); ctx.stroke();
+  ctx.fillStyle = "#cfd6df"; ctx.font = "11px system-ui"; ctx.textBaseline = "top";
+  ctx.fillText(m >= 1000 ? m / 1000 + " km" : m + " m", x0 + px + 6, y0 - 6);
+}
+
+// ------------------------------------------------------------------ legend
+function legend() {
+  const L = [];
+  const sw = (c, t) => `<div class="row"><span class="sw" style="background:${c}"></span>${t}</div>`;
+  const grad = (t, lo, hi, stops) => `<div><div>${t}</div><div class="grad" style="background:${rampCss(stops)}"></div><div class="ticks"><span>${lo}</span><span>${hi}</span></div></div>`;
+  if ($("lSec").checked) {
+    const m = $("secMode").value;
+    if (m === "state") L.push("<b>Sectors: cell state</b>", sw(STATE_COL.on, "on"), sw(STATE_COL.deact, "deactivating"), sw(STATE_COL.act, "activating"),
+                             ...[1, 2, 3].map(k => sw(CMD_COL[k], "asleep SM" + k)));
+    else if (m === "cmd") L.push("<b>Sectors: command</b>", ...LVL.map((l, k) => sw(CMD_COL[k], l)));
+    else {
+      const f = { util: v => pct(v), n_ue: v => v.toFixed(0), offered: fmtBps, served: fmtBps, power: fmtW, sinr: v => v + " dB", load: v => v.toFixed(1) }[m];
+      L.push(grad(`<b>Sectors: ${$("secMode").selectedOptions[0].text}</b>`, f(secRange[0]), f(secRange[1]) + (m === "load" ? "+" : "")));
+    }
+  }
+  if ($("lUE").checked) {
+    const m = $("ueMode").value;
+    if (m === "site") L.push("<b>UEs</b> coloured by serving site", sw("#ef5b5b", "✕ outage (no cell ≥ RSRP min)"));
+    else if (m === "los") L.push("<b>UEs: link to serving sector</b>", sw("#3fb68b", "outdoor, LOS"), sw("#e0a03a", "outdoor, NLOS"), sw("#9fd8ff", "indoor, facade LOS"), sw("#7a6cff", "indoor, facade NLOS"));
+    else if (m === "sinr") L.push(grad("<b>UEs: wideband SINR</b>", "-10 dB", "30 dB"));
+    else if (m === "slice") L.push("<b>UEs: RAN slice</b>" + (ST.slicing.enabled ? "" : " (slicing off: all eMBB)"),
+                                   ...ST.slicing.names.map((n, k) => sw(SLICE_COL[k], `${n} (${ST.slicing.n_ue[k]})`)));
+    else L.push(grad(`<b>UEs: ${m}</b> (log)`, m === "backlog" ? "10 kb" : "10 kb/s", m === "backlog" ? "1 Gb" : "1 Gb/s"));
+    L.push(`<div class="muted">white ring = in car</div>`);
+  }
+  if ($("lCov").checked && ST.coverage) L.push(grad("<b>LOS coverage</b> (# sites, outdoor)", "1", "≥" + Math.min(8, ST.coverage.reduce((a, c) => a + c.max, 0)), MAGMA), sw("rgba(239,60,60,.6)", "no LOS to any site"));
+  if ($("lBld").checked && ST.raster) L.push(grad("<b>Building height</b> (√ scale)", "0 m", ST.raster.hmax.toFixed(0) + " m", SLATE));
+  if (visImg && $("lVis").checked) L.push(sw("rgba(90,230,255,.55)", `viewshed of site ${selSite.site}`));
+  if (losChk) L.push(sw("#ff4fd8", "viewshed LOS, ray-trace NLOS"), sw("#ffb020", "viewshed NLOS, ray-trace LOS"));
+  if (selUE) L.push(`<div class="muted">UE links: white = serving, green = LOS, red dashed = NLOS, yellow = facade cell</div>`);
+  $("legend").innerHTML = L.join("");
+  $("legend").style.display = L.length ? "block" : "none";
+}
+
+// ------------------------------------------------------------------ dynamic state
+function applyState(s, rows) {
+  if (s.episode !== episode) { hist = []; episode = s.episode; losChk = null; }
+  if (rows) hist.push(...rows);
+  if (hist.length > 7200) hist = hist.slice(-7200);
+  S = s;
+  const h = s.hour, hh = Math.floor(h), mm = Math.floor((h - hh) * 60), ss = Math.floor(((h - hh) * 60 - mm) * 60);
+  $("clock").textContent = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+  $("stepinfo").textContent = `step ${s.step} / ${ST.episode_steps} · episode ${s.episode} · seed ${s.seed}` + (s.done ? " · DONE" : "");
+  $("period").textContent = s.period;
+  $("policy").value = s.policy;
+  if (document.activeElement !== $("seed")) $("seed").value = s.seed;
+  if (document.activeElement !== $("hour")) $("hour").value = s.start_hour;
+  const k = s.kpi;
+  $("rew").textContent = k.reward != null ? "reward " + k.reward.toFixed(3) : "";
+  $("kpis").innerHTML = [
+    kv("power", fmtW(k.power_total_w)), kv("P / P_ref", k.power_norm != null ? k.power_norm.toFixed(3) : "–"),
+    kv("mmWave power", fmtW(k.power_ctrl_w)), kv("macro power", fmtW(k.power_fixed_w)),
+    kv("offered", fmtBps(k.offered_bps)), kv("served", fmtBps(k.served_bps)),
+    kv("QoS violation", pct(k.qos_violation_frac), k.qos_violation_frac > 0.05 ? "bad" : ""),
+    kv("outage", pct(k.outage_frac), k.outage_frac > 0.01 ? "bad" : ""),
+    kv("dropped", pct(k.drop_frac)), kv("blocked", pct(k.blocked_frac)),
+    kv("sleep frac", pct(k.sleep_frac)), kv("backlog", k.backlog_bits != null ? fmtBits(k.backlog_bits) : "–"),
+    kv("UE tput mean", fmtBps(k.ue_tput_mean_bps)), kv("UE tput p5", fmtBps(k.ue_tput_p5_bps)),
+    kv("handovers", k.handovers ?? "–"), kv("forced HO / RLF", `${k.ho_forced ?? "–"} / ${k.rlf ?? "–"}`),
+    ...(ST.slicing.enabled ? [
+      kv("URLLC latency mean", fmtMs(k.urllc_latency_mean_s)),
+      kv("URLLC latency p99", fmtMs(k.urllc_latency_p99_s), k.urllc_latency_p99_s > ST.slicing.urllc_latency_budget_s ? "bad" : ""),
+      kv("URLLC > budget", pct(k.urllc_latency_viol_frac)), kv("URLLC pkts", k.urllc_pkts_delivered ?? "–"),
+      kv("mMTC connected", `${k.mmtc_connected ?? "–"} / ${k.mmtc_devices ?? "–"}`),
+      kv("mMTC per km²", k.mmtc_connected_per_km2 != null ? k.mmtc_connected_per_km2.toFixed(1) : "–"),
+    ] : []),
+  ].join("");
+  drawCharts(); renderTop(); renderInspector(); legend(); draw();
+}
+
+function drawChart(c, series, lo, hi, label) {
+  const r = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  c.width = r.width * dpr; c.height = r.height * dpr;
+  const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const w = r.width, h = r.height, pad = 4;
+  g.clearRect(0, 0, w, h);
+  g.strokeStyle = "#2a323d"; g.lineWidth = 1; g.beginPath(); g.moveTo(0, h - pad); g.lineTo(w, h - pad); g.stroke();
+  const n = Math.max(...series.map(s => s.y.length));
+  if (n < 1) return;
+  for (const s of series) {
+    g.strokeStyle = s.c; g.lineWidth = 1.4; g.beginPath();
+    s.y.forEach((v, i) => { const x = n === 1 ? w / 2 : i / (n - 1) * w, y = h - pad - (h - 2 * pad) * ((v ?? 0) - lo) / (hi - lo || 1); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    g.stroke();
+  }
+  if (label) { g.fillStyle = "#8a96a6"; g.font = "10px system-ui"; g.fillText(label, 4, 11); }
+}
+function drawCharts() {
+  const col = k => hist.map(r => r[k]);
+  const P = col("power_total_w"), Pc = col("power_ctrl_w");
+  const pmax = Math.max(1, ...P); drawChart($("chP"), [{ y: P, c: "#5aa9ff" }, { y: Pc, c: "#e0a03a" }], 0, pmax * 1.05);
+  $("cP").textContent = hist.length ? `0 – ${fmtW(pmax)}` : "";
+  const O = col("offered_bps"), Sv = col("served_bps"), tmax = Math.max(1, ...O, ...Sv);
+  drawChart($("chT"), [{ y: O, c: "#9b8cff" }, { y: Sv, c: "#3fb68b" }], 0, tmax * 1.05);
+  $("cT").textContent = hist.length ? `0 – ${fmtBps(tmax)}` : "";
+  const Q = col("qos_violation_frac"), Ou = col("outage_frac"), Sl = col("sleep_frac");
+  drawChart($("chQ"), [{ y: Sl, c: "#5aa9ff" }, { y: Q, c: "#ef5b5b" }, { y: Ou, c: "#e0a03a" }], 0, 1);
+  $("cQ").textContent = hist.length ? "0 – 100 %" : "";
+}
+
+function secRowHTML(s, hl) {
+  const d = S.sectors, st = ST.state_names[d.state[s]] + (d.state[s] === 2 ? " SM" + d.level[s] : "");
+  return `<tr class="click${hl ? " hl" : ""}" data-sec="${s}"><td>${s} <span class="muted">@${ST.sectors.site[s]}</span></td><td>${st}</td>` +
+    `<td>${pct(d.util[s])}</td><td>${d.n_ue[s]}</td><td>${fmtBps(d.offered[s])}</td><td>${fmtBps(d.served[s])}</td><td>${fmtW(d.power[s])}</td></tr>`;
+}
+const SEC_HEAD = `<tr><th>sector</th><th>state</th><th>util</th><th>UEs</th><th>offered</th><th>served</th><th>power</th></tr>`;
+function renderTop() {
+  const by = $("topBy").value, d = S.sectors;
+  const idx = [...Array(ST.n_sectors).keys()].filter(s => siteVisible(ST.sectors.site[s])).sort((a, b) => d[by][b] - d[by][a]).slice(0, 10);
+  $("top").innerHTML = `<table>${SEC_HEAD}${idx.map(s => secRowHTML(s, sel?.kind === "site" && sel.sector === s)).join("")}</table>`;
+}
+
+function renderInspector() {
+  const el = $("insp");
+  if (!sel) { el.innerHTML = `<span class="muted">Click a site/sector or a UE on the map.</span>`; return; }
+  if (sel.kind === "site" && selSite) {
+    const i = sel.id, d = S.sectors, secs = selSite.sectors, ctrl = ST.sectors.ctrl[secs[0]] === 1;
+    const tier = ST.tier_names[ST.sites.tier[i]];
+    const cmdRow = (label, ss) => {
+      const cur = ss.map(s => S.policy === "manual" ? S.manual_cmd[s] : d.cmd[s]);
+      return `<div class="row cmdbtns"><span style="width:62px" class="muted">${label}</span>` + ST.action_levels.map(l =>
+        `<button data-cmd="${l}" data-secs="${ss.join(",")}" class="${cur.every(c => c === l) ? "on" : ""}" ${ctrl ? "" : "disabled"}>${LVL[l]}</button>`).join("") + `</div>`;
+    };
+    const ueCount = d.n_ue ? secs.reduce((a, s) => a + d.n_ue[s], 0) : 0;
+    el.innerHTML = `<div class="row" style="justify-content:space-between"><b>Site ${i}</b><span class="pill">${tier}${ctrl ? "" : " · always on"}</span></div>` +
+      `<div class="grid2">${kv("position", `${ST.sites.x[i].toFixed(0)}, ${ST.sites.y[i].toFixed(0)} m`)}${kv("antenna h", ST.sites.h[i].toFixed(1) + " m")}` +
+      `${kv("roof h (raster)", selSite.roof_h != null ? selSite.roof_h.toFixed(1) + " m" : "–")}${kv("downtilt", ST.sites.tilt[i].toFixed(1) + "°")}` +
+      `${kv("viewshed cells", selSite.n_vis)}${kv("SA visible", selSite.vis_frac != null ? pct(selSite.vis_frac) : "–")}` +
+      `${kv("attached UEs", ueCount)}${kv("sector az", secs.map(s => ST.sectors.az[s].toFixed(0) + "°").join(" / "))}</div>` +
+      `<table style="margin-top:6px">${SEC_HEAD}${secs.map(s => secRowHTML(s, sel.sector === s)).join("")}</table>` +
+      `<div style="margin-top:6px">${secs.map(s => cmdRow("sector " + s, [s])).join("")}${cmdRow("all 3", secs)}</div>` +
+      (ctrl ? `<div class="muted">Setting a command switches the policy to <b>manual</b>; it applies from the next step.</div>` : "") +
+      `<div class="row" style="margin-top:6px"><button id="bLos" ${selSite.vis_b64 ? "" : "disabled"}>Check viewshed vs ray-trace</button></div>` +
+      (losChk && losChk.site === i ? `<div>${kv("samples within " + losChk.radius_m.toFixed(0) + " m", losChk.n)}` +
+        `${kv("agreement", pct(losChk.agree_frac), losChk.agree_frac >= 0.95 ? "ok" : "bad")}` +
+        `${kv("LOS by viewshed / by ray-trace", losChk.los_vis + " / " + losChk.los_ray)}` +
+        `${kv("viewshed-only / ray-only LOS", losChk.vis_only + " / " + losChk.ray_only)}</div>` : "");
+    el.querySelectorAll("[data-cmd]").forEach(b => b.onclick = () => command(b.dataset.secs.split(",").map(Number), +b.dataset.cmd));
+    $("bLos").onclick = runLosCheck;
+  } else if (sel.kind === "ue" && selUE) {
+    const d = selUE, u = S.ues, i = d.ue, srv = u.serving[i];
+    const f = u.flags[i];
+    const rows = d.candidates.map(c => `<tr class="${c.sector === srv ? "hl" : ""}"><td>${c.sector} <span class="muted">@${c.site}</span></td>` +
+      `<td>${ST.tier_names[c.tier]}</td><td>${c.rsrp_dbm.toFixed(1)}</td><td>${c.metric == null ? "–" : c.metric.toFixed(1)}</td>` +
+      `<td class="${c.los ? "ok" : "bad"}">${c.los ? "LOS" : "NLOS"}</td><td>${c.d2d_m.toFixed(0)}</td><td>${c.sinr_db.toFixed(1)}</td>` +
+      `<td>${c.on_air ? "" : "<span class='warn'>off</span>"}</td></tr>`).join("");
+    const best = d.candidates.filter(c => c.metric != null).sort((a, b) => b.metric - a.metric)[0];
+    const cur = d.candidates.find(c => c.sector === srv);
+    let why = "";
+    if (srv < 0) why = `<span class="bad">no on-air sector above ${ST.rsrp_min_dbm} dBm RSRP (outage)</span>`;
+    else if (best && cur && best.sector !== srv) why = `best is ${best.sector} (+${(best.metric - cur.metric).toFixed(1)} dB), kept by ${ST.ho_hysteresis_db} dB hysteresis`;
+    else if (best && best.sector === srv) why = `<span class="ok">serving = best selection metric</span>`;
+    el.innerHTML = `<div class="row" style="justify-content:space-between"><b>UE ${i}</b><span class="pill">${d.slice} · ${f & 1 ? "indoor" : "outdoor"}${f & 4 ? " · in car" : ""}${d.vehicle ? " · vehicle" : ""}</span></div>` +
+      `<div class="grid2">${kv("position", `${d.x.toFixed(0)}, ${d.y.toFixed(0)} m`)}${kv("serving", srv >= 0 ? `${srv} @ site ${ST.sectors.site[srv]}` : "none")}` +
+      `${kv("offered", fmtBps(d.offered_bps))}${kv("served", fmtBps(d.served_bps))}${kv("backlog", fmtBits(d.backlog_bits))}${kv("SINR", d.sinr_db.toFixed(1) + " dB")}` +
+      `${kv("handovers", d.handovers)}${kv("prev cell", d.prev_serving)}` +
+      (d.los_cell ? `${kv("building h here", d.los_cell.height_here.toFixed(1) + " m")}${kv("dist. to facade", d.los_cell.d_in.toFixed(1) + " m")}` : "") + `</div>` +
+      `<div style="margin:4px 0">${why}</div>` +
+      `<table><tr><th>sector</th><th>tier</th><th>RSRP</th><th>metric</th><th>LOS</th><th>d [m]</th><th>SINR</th><th></th></tr>${rows}</table>` +
+      `<div class="muted">metric = RSRP/RE + tier CRE offset (${ST.rsrp_offset_db.join(" / ")} dB); −∞ if off-air or < ${ST.rsrp_min_dbm} dBm. ` +
+      `LOS is the viewshed lookup${d.indoor ? " at the facade cell (yellow square)" : ""}.</div>`;
+  } else el.innerHTML = `<span class="muted">loading…</span>`;
+  el.querySelectorAll("tr[data-sec]").forEach(tr => tr.onclick = () => selectSector(+tr.dataset.sec));
+  $("top").querySelectorAll("tr[data-sec]").forEach(tr => tr.onclick = () => selectSector(+tr.dataset.sec));
+}
+
+// ------------------------------------------------------------------ selection
+async function selectSite(i, sector = null) {
+  sel = { kind: "site", id: i, sector }; selUE = null;
+  if (!selSite || selSite.site !== i) {
+    selSite = null; visImg = null; renderInspector(); draw();
+    selSite = await api("/api/site?id=" + i);
+    if (selSite.vis_b64 && ST.raster) {
+      const bits = b64bytes(selSite.vis_b64);
+      visImg = makeImg(ST.raster.nc, ST.raster.nr, (k, px) => {
+        if (!(bits[k >> 3] >> (k & 7) & 1)) return false;
+        px[0] = 90; px[1] = 230; px[2] = 255; px[3] = 120; return true;
+      });
+      selSite.bits = bits;
+    }
+  }
+  if (losChk && losChk.site !== i) losChk = null;
+  renderInspector(); renderTop(); legend(); draw();
+}
+function selectSector(s) { selectSite(ST.sectors.site[s], s); }
+async function selectUE(i) {
+  sel = { kind: "ue", id: i }; selSite = null; visImg = null; losChk = null;
+  selUE = await api("/api/ue?id=" + i);
+  renderInspector(); legend(); draw();
+}
+function deselect() { sel = null; selSite = null; selUE = null; visImg = null; losChk = null; renderInspector(); renderTop(); legend(); draw(); }
+async function refreshSelection() { if (sel?.kind === "ue") { selUE = await api("/api/ue?id=" + sel.id); renderInspector(); draw(); } }
+
+async function runLosCheck() {
+  losChk = await busy(() => api(`/api/los_check?id=${sel.id}&n=3000`));
+  renderInspector(); legend(); draw();
+}
+
+function pick(px, py) {
+  if (S && $("lUE").checked) {
+    let best = -1, bd = 7 * 7;
+    for (let i = 0; i < S.ues.x.length; i++) {
+      const dx = sx(S.ues.x[i]) - px, dy = sy(S.ues.y[i]) - py, d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = i; }
+    }
+    if (best >= 0) return { kind: "ue", id: best };
+  }
+  let hit = null, bestScore = Infinity;
+  for (let i = 0; i < ST.n_sites; i++) {
+    if (!siteVisible(i)) continue;
+    const dx = px - sx(ST.sites.x[i]), dy = py - sy(ST.sites.y[i]), d = Math.hypot(dx, dy), R = secRadius(i * 3);
+    if (d > R + 3) continue;
+    const score = d / R + (ST.sites.tier[i] === 0 && ST.tier_names.length > 1 ? 1 : 0);   // prefer small cells over the umbrella
+    if (score < bestScore) {
+      bestScore = score;
+      const ang = Math.atan2(-dy, dx) * 180 / Math.PI;
+      let sec = null, bestA = 999;
+      ST.sectors.site.forEach((site, s) => { if (site !== i) return; const a = Math.abs(((ang - ST.sectors.az[s]) % 360 + 540) % 360 - 180); if (a < bestA) { bestA = a; sec = s; } });
+      hit = { kind: "site", id: i, sector: d < 4 ? null : sec };
+    }
+  }
+  return hit;
+}
+
+// ------------------------------------------------------------------ hover readout
+function hover(px, py) {
+  const x = wx(px), y = wy(py), L = [];
+  const lat = ST.proj.lat0 + y / ST.proj.ky, lon = ST.proj.lon0 + x / ST.proj.kx;
+  L.push(`x ${x.toFixed(0).padStart(6)} m   y ${y.toFixed(0).padStart(6)} m`, `lat ${lat.toFixed(5)}  lon ${lon.toFixed(5)}`);
+  const r = ST.raster;
+  if (r) {
+    const c = Math.floor((x - r.origin[0]) / r.res), rr = Math.floor((y - r.origin[1]) / r.res);
+    if (c >= 0 && rr >= 0 && c < r.nc && rr < r.nr) {
+      const k = rr * r.nc + c, h = Hq[k] / 255 * r.hmax;
+      L.push(`cell (${rr}, ${c})  ` + (Hq[k] ? `building ≈${h.toFixed(0)} m` : "outdoor"));
+      if (COV.length && !Hq[k]) L.push("LOS sites: " + ST.coverage.map((cv, t) => `${cv.name} ${COV[t][k]}`).join(", "));
+      if (selSite?.bits && !Hq[k]) L.push(`site ${selSite.site} viewshed: ${(selSite.bits[k >> 3] >> (k & 7) & 1) ? "LOS" : "NLOS"}`);
+    }
+  }
+  const p = S && pick(px, py);
+  if (p?.kind === "ue") {
+    const u = S.ues, i = p.id, s = u.serving[i];
+    L.push(`UE ${i} → ${s >= 0 ? `sector ${s} (site ${ST.sectors.site[s]})` : "OUTAGE"}`,
+           `  ${u.flags[i] & 1 ? "indoor" : "outdoor"}, ${u.flags[i] & 2 ? "LOS" : "NLOS"} · SINR ${u.sinr[i].toFixed(1)} dB`,
+           `  served ${fmtBps(u.served[i])} / offered ${fmtBps(u.offered[i])}`);
+  } else if (p?.kind === "site") {
+    const s = p.sector, d = S.sectors;
+    L.push(`site ${p.id}` + (s != null ? ` · sector ${s}: ${ST.state_names[d.state[s]]}${d.state[s] === 2 ? " SM" + d.level[s] : ""}` : ""));
+    if (s != null) L.push(`  util ${pct(d.util[s])} · ${d.n_ue[s]} UEs · ${fmtBps(d.served[s])}`);
+  }
+  $("hover").textContent = L.join("\n");
+  $("hover").style.display = "block";
+}
+
+// ------------------------------------------------------------------ actions
+async function step(n) {
+  const r = await api("/api/step", { n });
+  $("steptime").textContent = `${(r.step_s * 1000 / r.rows.length).toFixed(0)} ms/step`;
+  applyState(r, r.rows);
+  await refreshSelection();
+  return r;
+}
+async function command(secs, level) { await api("/api/command", { sectors: secs, level }); applyState(await api("/api/state")); }
+async function togglePlay() {
+  playing = !playing; $("bPlay").textContent = playing ? "❚❚ Pause" : "▶ Play"; $("bPlay").classList.toggle("on", playing);
+  while (playing) {
+    try { const r = await step(1); if (r.done) break; } catch (e) { break; }
+  }
+  playing = false; $("bPlay").textContent = "▶ Play"; $("bPlay").classList.remove("on");
+}
+
+function bindUI() {
+  $("bStep").onclick = () => busy(() => step(1));
+  $("bStepN").onclick = () => busy(() => step(+$("nSteps").value || 1));
+  $("nSteps").oninput = () => $("nLbl").textContent = $("nSteps").value;
+  $("bPlay").onclick = togglePlay;
+  $("bReset").onclick = async () => {
+    playing = false;
+    const r = await busy(() => api("/api/reset", { seed: +$("seed").value, start_hour: +$("hour").value }));
+    $("steptime").textContent = `reset ${r.reset_s.toFixed(1)} s`;
+    applyState(r); refreshSelection();
+  };
+  $("policy").onchange = async () => { await api("/api/policy", { name: $("policy").value }); applyState(await api("/api/state")); };
+  $("bClear").onclick = () => { hist = []; drawCharts(); };
+  $("topBy").onchange = renderTop;
+  $("lFoot").onchange = async () => {
+    if ($("lFoot").checked && !footPath) {
+      footprints = await busy(() => api("/api/footprints"));
+      footPath = new Path2D();
+      for (const p of footprints.polys) { footPath.moveTo(p[0], p[1]); for (let k = 2; k < p.length; k += 2) footPath.lineTo(p[k], p[k + 1]); footPath.closePath(); }
+    }
+    draw();
+  };
+  for (const id of ["lBld", "lCov", "lVis", "lSec", "lLines", "lUE", "lPOI", "lLbl", "lMacro", "covTier", "secMode", "ueMode"])
+    $(id).addEventListener("change", () => { legend(); renderTop(); draw(); });
+
+  let drag = null, moved = false;
+  cv.addEventListener("mousedown", e => { drag = { x: e.offsetX, y: e.offsetY, cx: view.cx, cy: view.cy }; moved = false; });
+  window.addEventListener("mouseup", e => {
+    if (drag && !moved && e.target === cv) {
+      const p = pick(e.offsetX, e.offsetY);
+      if (!p) deselect(); else if (p.kind === "ue") selectUE(p.id); else selectSite(p.id, p.sector);
+    }
+    drag = null;
+  });
+  cv.addEventListener("mousemove", e => {
+    if (drag) {
+      const dx = e.offsetX - drag.x, dy = e.offsetY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+      if (moved) { view.cx = drag.cx - dx / view.s; view.cy = drag.cy + dy / view.s; draw(); }
+    }
+    hover(e.offsetX, e.offsetY);
+  });
+  cv.addEventListener("mouseleave", () => $("hover").style.display = "none");
+  cv.addEventListener("wheel", e => {
+    e.preventDefault();
+    const x = wx(e.offsetX), y = wy(e.offsetY), f = Math.exp(-e.deltaY * 0.0015);
+    view.s = clamp(view.s * f, 0.02, 20);
+    view.cx = x - (e.offsetX - W / 2) / view.s; view.cy = y + (e.offsetY - H / 2) / view.s;
+    draw();
+  }, { passive: false });
+  window.addEventListener("keydown", e => {
+    if (["INPUT", "SELECT"].includes(e.target.tagName)) return;
+    if (e.code === "Space") { e.preventDefault(); busy(() => step(e.shiftKey ? (+$("nSteps").value || 1) : 1)); }
+    else if (e.key === "p" || e.key === "P") togglePlay();
+    else if (e.key === "f" || e.key === "F") fit();
+    else if (e.key === "Escape") deselect();
+    else if ("0123".includes(e.key) && sel?.kind === "site" && ST.action_levels.includes(+e.key)) {
+      const secs = sel.sector != null ? [sel.sector] : selSite?.sectors;
+      if (secs && ST.sectors.ctrl[secs[0]]) command(secs, +e.key);
+    }
+  });
+}
+
+init().catch(e => showErr(String(e)));
+</script>
+</body>
+</html>

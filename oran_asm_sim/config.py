@@ -314,6 +314,64 @@ class TrafficConfig:
 
 
 # --------------------------------------------------------------------------- #
+# RAN slicing
+# --------------------------------------------------------------------------- #
+SLICE_NAMES: Tuple[str, str, str] = ("eMBB", "URLLC", "mMTC")
+
+
+@dataclass
+class SlicingConfig:
+    """Three RAN slices with a static (hard) PRB partition; no slicing policy.
+
+    ``enabled=False``: every UE is eMBB and eMBB owns all PRBs (the unsliced network).
+    ``enabled=True``: ``ue_share`` of the UEs belong to each slice and every sector reserves
+    ``prb_share`` of its PRBs to each slice (a contiguous PRB range per slice, eMBB lowest).
+    A slice only ever uses its own PRBs, even when they are idle and another slice is backlogged.
+
+    Shares are fractions in slice order (eMBB, URLLC, mMTC), or a dict keyed by slice name, and
+    must sum to 1, e.g. ``prb_share=(0.6, 0.2, 0.2)`` for 60 / 20 / 20 % of the PRBs.
+
+    Traffic: eMBB is the FTP model 3 of :class:`TrafficConfig`. URLLC sends fixed-size packets
+    (TR 38.913 7.9: 32 bytes within 1 ms user-plane latency) and has its per-packet latency measured.
+    mMTC devices send one 32-byte packet every 2 h (ITU-R M.2412 connection-density traffic) and are
+    stationary sensors by default; their KPI is the number of connected devices."""
+    enabled: bool = False
+    prb_share: Any = (1 / 3, 1 / 3, 1 / 3)
+    ue_share: Any = (1 / 3, 1 / 3, 1 / 3)
+    # URLLC
+    urllc_packet_bits: float = 32 * 8
+    urllc_rate_pkts_per_s: float = 20.0     # per UE at diurnal factor 1 (Poisson)
+    urllc_diurnal: bool = True
+    urllc_latency_budget_s: float = 1e-3    # TR 38.913 7.9
+    urllc_max_queue_pkts: int = 128         # per-UE buffer; arrivals that do not fit are dropped
+    # mMTC
+    mmtc_packet_bits: float = 32 * 8
+    mmtc_interval_s: float = 7200.0         # mean time between packets per device (Poisson)
+    mmtc_delay_budget_s: float = 10.0
+    mmtc_static: bool = True
+
+    def _shares(self, v, what: str) -> Tuple[float, float, float]:
+        if isinstance(v, dict):
+            unknown = set(v) - set(SLICE_NAMES)
+            if unknown:
+                raise ValueError(f"slicing.{what}: unknown slice(s) {sorted(unknown)}, expected {SLICE_NAMES}")
+            v = [v.get(n, 0.0) for n in SLICE_NAMES]
+        v = tuple(float(x) for x in v)
+        if len(v) != len(SLICE_NAMES):
+            raise ValueError(f"slicing.{what} needs {len(SLICE_NAMES)} values {SLICE_NAMES}, got {v}")
+        if any(x < 0 or x != x for x in v) or abs(sum(v) - 1.0) > 1e-6:
+            raise ValueError(f"slicing.{what} must be non-negative fractions summing to 1 in the order "
+                             f"{SLICE_NAMES}, e.g. (0.6, 0.2, 0.2) for 60/20/20 %; got {v}")
+        return v
+
+    def resolved_prb_share(self) -> Tuple[float, float, float]:
+        return self._shares(self.prb_share, "prb_share") if self.enabled else (1.0, 0.0, 0.0)
+
+    def resolved_ue_share(self) -> Tuple[float, float, float]:
+        return self._shares(self.ue_share, "ue_share") if self.enabled else (1.0, 0.0, 0.0)
+
+
+# --------------------------------------------------------------------------- #
 # Power model / ASMs  [USMAN25]
 # --------------------------------------------------------------------------- #
 @dataclass
@@ -385,6 +443,7 @@ class SimConfig:
     power: PowerConfig = field(default_factory=PowerConfig)
     env: EnvConfig = field(default_factory=EnvConfig)
     hetnet: HetNetConfig = field(default_factory=HetNetConfig)
+    slicing: SlicingConfig = field(default_factory=SlicingConfig)
 
     # ------------------------------------------------------------------ #
     def tiers(self) -> List[Tier]:

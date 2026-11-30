@@ -1,14 +1,14 @@
 """oran_asm_sim - vectorised 3GPP-style system-level simulator for per-sector
 O-RU Advanced Sleep Mode (ASM) control, packaged as Gymnasium / RLlib envs."""
 from .config import (EnvConfig, GeometryConfig, HetNetConfig, MobilityConfig, PeriodConfig, PowerConfig,
-                     RadioConfig, SimConfig, TierConfig, TrafficConfig)
+                     RadioConfig, SimConfig, SLICE_NAMES, SlicingConfig, TierConfig, TrafficConfig)
 from .env import ORanASMEnv, ORanASMMultiAgentEnv
 from .graph_env import ORanASMGraphEnv
 from .power import ASM_TIMING, ORUPowerModel
 from .simulator import ORANSystemSimulator
 
 __all__ = ["SimConfig", "GeometryConfig", "RadioConfig", "MobilityConfig", "PeriodConfig",
-           "TrafficConfig", "PowerConfig", "EnvConfig", "HetNetConfig", "TierConfig", "ORANSystemSimulator", "ORanASMEnv",
+           "TrafficConfig", "PowerConfig", "EnvConfig", "HetNetConfig", "TierConfig", "SlicingConfig", "SLICE_NAMES", "ORANSystemSimulator", "ORanASMEnv",
            "ORanASMMultiAgentEnv", "ORanASMGraphEnv", "ORUPowerModel", "ASM_TIMING", "register"]
 __version__ = "0.2.0"
 
