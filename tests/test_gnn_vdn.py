@@ -16,7 +16,7 @@ def _rollout(env, n, seed=0):
     rng = np.random.default_rng(seed)
     obs = [env.reset(seed=1)[0]]
     for _ in range(n):
-        obs.append(env.step({a: rng.integers(5, size=3) for a in env.agents})[0])
+        obs.append(env.step({a: rng.integers(4, size=3) for a in env.agents})[0])
     return [np.stack([o[a] for a in env.agents]) for o in obs]
 
 

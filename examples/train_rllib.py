@@ -4,8 +4,8 @@
     python examples/train_rllib.py --mode single --preset fast --iters 50
     python examples/train_rllib.py --mode multi  --preset dtla_19site --iters 200
 
-single : one centralised agent, MultiDiscrete([5] * n_sectors) action
-multi  : one agent per O-RU (one per site), MultiDiscrete([5] * 3) action (one command per
+single : one centralised agent, MultiDiscrete([4] * n_sectors) action
+multi  : one agent per O-RU (one per site), MultiDiscrete([4] * 3) action (one command per
          sector it controls), one shared policy (parameter sharing)
 """
 import argparse

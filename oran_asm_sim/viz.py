@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-STATE_COLORS = {0: "#2a9d8f", 1: "#e9c46a", 2: "#264653", 3: "#f4a261"}
-LEVEL_COLORS = ["#2a9d8f", "#8ab17d", "#e9c46a", "#f4a261", "#264653"]
+LEVEL_COLORS = ["#2a9d8f", "#e9c46a", "#f4a261", "#264653"]     # ACTIVE, SM1, SM2, SM3
 
 
 def plot_network(sim, ax, show_ues=True, show_pois=True, title=None, cmd=None):
@@ -26,7 +25,7 @@ def plot_network(sim, ax, show_ues=True, show_pois=True, title=None, cmd=None):
         if cmd is not None:
             c = LEVEL_COLORS[int(cmd[s])]
         else:
-            c = STATE_COLORS[int(sim.state[s])] if sim.state[s] != 0 else LEVEL_COLORS[int(sim.asm_level[s])]
+            c = LEVEL_COLORS[0 if sim.on_air[s] else int(sim.sleep_level[s])]
         w = mpatches.Wedge((x, y), r, np.degrees(az) - 55, np.degrees(az) + 55, fc=c, ec="white", lw=0.5,
                            alpha=0.35 if macro[s] else 0.85, zorder=1 if macro[s] else 2)
         ax.add_patch(w)
@@ -50,6 +49,6 @@ def plot_network(sim, ax, show_ues=True, show_pois=True, title=None, cmd=None):
     if title:
         ax.set_title(title, fontsize=9)
     handles = [mpatches.Patch(color=c, label=l) for c, l in
-               zip(LEVEL_COLORS, ["no ASM", "SM1", "SM2", "SM3", "SM4 (off)"])]
+               zip(LEVEL_COLORS, ["ACTIVE", "SM1", "SM2", "SM3"])]
     ax.legend(handles=handles, loc="lower left", fontsize=6, framealpha=0.8)
     return ax

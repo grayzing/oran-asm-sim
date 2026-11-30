@@ -27,7 +27,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from oran_asm_sim.baselines import AlwaysOn, FixedASM, LoadThresholdSM4, run_policy  # noqa: E402
+from oran_asm_sim.baselines import AlwaysOn, FixedASM, LoadThresholdSleep, run_policy  # noqa: E402
 from oran_asm_sim.config import PRESETS  # noqa: E402
 from oran_asm_sim.graph_env import ORanASMGraphEnv  # noqa: E402
 
@@ -105,7 +105,7 @@ def evaluate(args, trained):
     from oran_asm_sim.vdn import TEAM_POLICY, DRQNPolicy
 
     base_env = ORanASMGraphEnv(env_config(args, "gnn_vdn"))
-    entries = [(p, base_env) for p in (AlwaysOn(), FixedASM(1), FixedASM(2), FixedASM(3), LoadThresholdSM4())]
+    entries = [(p, base_env) for p in (AlwaysOn(), FixedASM(1), FixedASM(2), FixedASM(3), LoadThresholdSleep())]
     for variant, ckpt in trained:
         module = RLModule.from_checkpoint(os.path.join(ckpt, "learner_group", "learner", "rl_module", TEAM_POLICY))
         ma = ORanASMGraphEnv(env_config(args, variant))

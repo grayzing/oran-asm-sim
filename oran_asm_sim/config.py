@@ -371,7 +371,8 @@ class EnvConfig:
     w_qos: float = 2.0
     w_outage: float = 4.0
     w_drop: float = 2.0
-    action_set: Tuple[int, ...] = (0, 1, 2, 3, 4)   # 0=no ASM, 1..3=opportunistic SMk, 4=SM4 off
+    # 0=ACTIVE, 1..3=SMk: hand the sector's UEs off to the best-RSRP on-air sector, then sleep in SMk
+    action_set: Tuple[int, ...] = (0, 1, 2, 3)
     seed: Optional[int] = None
 
 

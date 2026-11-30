@@ -109,26 +109,72 @@ def test_pf_conservation_and_fairness():
 
 
 # ---------------------------------------------------------------- engine / env
-def test_sm4_all_off_gives_outage_and_low_power():
+@pytest.mark.parametrize("lvl", [1, 2, 3])
+def test_all_asleep_gives_outage_and_sleep_power(lvl):
     sim = ORANSystemSimulator(SimConfig.from_dict(HOMOG), seed=1)
     for _ in range(3):
-        m = sim.step(np.full(sim.S, 4))
+        m = sim.step(np.full(sim.S, lvl))
+    assert np.all(sim.state == 2) and np.all(sim.sleep_level == lvl)
     assert m["outage_frac"] == pytest.approx(1.0)
-    assert m["power_total_w"] == pytest.approx(sim.S * sim.power.sleep_power[4][0], rel=1e-6)
+    assert m["power_total_w"] == pytest.approx(sim.S * sim.power.sleep_power[lvl][0], rel=1e-6)
+    assert m["sleep_frac"] == pytest.approx(1.0)
 
 
-def test_hetnet_macro_ignores_sm4_and_keeps_umbrella():
+def test_sm4_is_not_an_action():
+    sim = ORANSystemSimulator(SimConfig.from_dict(SMALL), seed=1)
+    with pytest.raises(ValueError):
+        sim.step(np.full(sim.S, 4))
+    with pytest.raises(ValueError):
+        ORanASMEnv(dict(SMALL, env=dict(SMALL["env"], action_set=(0, 4))))
+    env = ORanASMEnv(dict(SMALL))
+    assert env.action_space.nvec.tolist() == [4] * env.S
+
+
+def test_hetnet_macro_ignores_sleep_and_keeps_umbrella():
     sim = ORANSystemSimulator(SimConfig.from_dict(SMALL), seed=1)
     macro = ~sim.controllable
     for _ in range(3):
-        m = sim.step(np.full(sim.S, 4))                 # SM4 for everyone: only mmWave obeys
+        m = sim.step(np.full(sim.S, 3))                 # SM3 for everyone: only mmWave obeys
     assert np.all(sim.state[macro] == 0) and np.all(sim.state[~macro] == 2)
     assert m["outage_frac"] < 1.0 and m["n_ue_tier"][0] > 0 and m["n_ue_tier"][1] == 0
-    assert m["power_sector_w"][~macro] == pytest.approx(sim.power.sleep_power[4][~macro], rel=1e-6)
+    assert m["power_sector_w"][~macro] == pytest.approx(sim.power.sleep_power[3][~macro], rel=1e-6)
     assert np.all(m["power_sector_w"][macro] >= sim.power.p_idle[macro] - 1e-6)
 
 
-def test_asm_saves_energy():
+def test_sleep_hands_ues_off_to_best_rsrp_other_sector():
+    sim = ORANSystemSimulator(SimConfig.from_dict(SMALL), seed=4)
+    for _ in range(3):
+        sim.step(np.zeros(sim.S, int))
+    cnt = np.bincount(sim.serving[sim.serving >= 0], minlength=sim.S)
+    i = sim.ctrl[np.argmax(cnt[sim.ctrl])]                 # busiest mmWave sector
+    L = np.where(sim.serving == i)[0]
+    assert L.size > 0
+    a = np.zeros(sim.S, int)
+    a[i] = 2
+    sim._apply_actions(a)
+    assert sim.state[i] == 1 and sim.sleep_level[i] == 2
+    acc = dict(ho=0, ho_forced=0, ho_mobility=0, ho_intra=0, ho_inter=0, ho_pingpong=0, rlf=0, reconnect=0,
+               ho_out_sec=np.zeros(sim.S, int), ho_in_sec=np.zeros(sim.S, int))
+    others = sim.serving.copy()
+    sim._sleep_handoff(acc)
+    # only the UEs of i moved, each to the on-air sector j != i with the best selection metric
+    assert np.array_equal(np.delete(sim.serving, L), np.delete(others, L))
+    metric = sim._selection_metric(sim.G[L], sim.on_air)
+    assert not np.isfinite(metric[:, i]).any()
+    ok = np.isfinite(metric).any(1)
+    assert np.array_equal(sim.serving[L][ok], np.argmax(metric, 1)[ok]) and np.all(sim.serving[L] != i)
+    assert np.all(sim.serving[L][~ok] == -1)
+    assert acc["ho_forced"] == ok.sum() and acc["ho_mobility"] == 0 and acc["ho_out_sec"][i] == ok.sum()
+    # the full step then puts i to sleep and keeps it empty
+    m = sim.step(a)
+    assert sim.state[i] == 2 and m["n_ue_sector"][i] == 0
+    p_sm2 = sim.power.sleep_power[2][i]
+    assert p_sm2 < m["power_sector_w"][i] < 1.01 * p_sm2          # incl. the 0.5 ms deactivation
+    m = sim.step(a)
+    assert m["power_sector_w"][i] == pytest.approx(p_sm2, rel=1e-6) and m["n_ue_sector"][i] == 0
+
+
+def test_sleep_saves_energy():
     res = {}
     for lvl in (0, 2):
         sim = ORANSystemSimulator(SimConfig.from_dict(SMALL), seed=5)
@@ -136,14 +182,19 @@ def test_asm_saves_energy():
     assert res[2] < 0.8 * res[0]
 
 
-def test_sm4_wakeup_takes_activation_time():
+@pytest.mark.parametrize("lvl", [1, 2, 3])
+def test_wakeup_takes_activation_time(lvl):
+    from oran_asm_sim.power import ASM_TIMING
     cfg = SimConfig.from_dict(SMALL)
     sim = ORANSystemSimulator(cfg, seed=1)
-    sim.step(np.full(sim.S, 4))
-    sim.step(np.full(sim.S, 4))
+    sim.step(np.full(sim.S, lvl))
     assert np.all(sim.state[sim.ctrl] == 2) and np.all(sim.state[~sim.controllable] == 0)
-    sim.step(np.zeros(sim.S, int))            # 0.5 s activation inside a 1 s step
-    assert np.all(sim.state == 0)
+    sim._apply_actions(np.zeros(sim.S, int))
+    assert np.all(sim.state[sim.ctrl] == 3)
+    assert sim.timer[sim.ctrl] == pytest.approx(np.full(len(sim.ctrl), ASM_TIMING[lvl][2]))
+    m = sim.step(np.zeros(sim.S, int))       # activation (<= 5 ms) inside the first mini-period
+    assert np.all(sim.state == 0) and np.all(sim.sleep_level == 0)
+    assert m["n_ue_tier"][1] > 0             # UEs re-attach to the woken mmWave sectors
 
 
 def test_mobility_bounds_and_communities():
@@ -184,19 +235,19 @@ def test_env_api_single_and_multi():
 def test_oru_controls_its_three_sectors():
     ma = ORanASMMultiAgentEnv(dict(SMALL))
     ma.reset(seed=3)
-    ma.step({ma.agents[1]: [0, 4, 2]})                    # missing agents act 0
+    ma.step({ma.agents[1]: [0, 3, 2]})                    # missing agents act 0
     s0, s1, s2 = ma.sectors_of[1]
     cmd = ma.core._last_cmd
-    assert cmd[s0] == 0 and cmd[s1] == 4 and cmd[s2] == 2
+    assert cmd[s0] == 0 and cmd[s1] == 3 and cmd[s2] == 2
     assert (np.delete(cmd, ma.sectors_of[1]) == 0).all()
-    assert np.array_equal(ma.sector_actions(ma.sector_actions({ma.agents[1]: [0, 4, 2]})[ma.sectors_of]),
-                          ma.sector_actions({ma.agents[1]: [0, 4, 2]}))
+    assert np.array_equal(ma.sector_actions(ma.sector_actions({ma.agents[1]: [0, 3, 2]})[ma.sectors_of]),
+                          ma.sector_actions({ma.agents[1]: [0, 3, 2]}))
 
 
 def test_oru_pooling_is_permutation_invariant_and_sleeping_sector_sees_ues():
     ma = ORanASMMultiAgentEnv(dict(SMALL))
     ma.reset(seed=3)
-    acts = {a: ([4, 0, 0] if i == 0 else [0, 0, 0]) for i, a in enumerate(ma.agents)}
+    acts = {a: ([3, 0, 0] if i == 0 else [0, 0, 0]) for i, a in enumerate(ma.agents)}
     for _ in range(2):
         obs, *_ = ma.step(acts)
     sec, ue, k, _, _ = ma.sector_ue_kpis()
@@ -212,7 +263,7 @@ def test_oru_pooling_is_permutation_invariant_and_sleeping_sector_sees_ues():
             ref = np.concatenate([[c.mean(), c.std(), c.min(), c.max()] for c in ks.T])
             assert np.allclose(obs[a][j * D:j * D + 12], ref, atol=1e-5)
     s_sleep = ma.sectors_of[0, 0]
-    assert ma.core.sim.state[s_sleep] == 2 and (sec == s_sleep).sum() > 0     # SM4 sector still sees its UEs
+    assert ma.core.sim.state[s_sleep] == 2 and (sec == s_sleep).sum() > 0     # sleeping sector still sees its UEs
 
 
 def test_reproducible():
@@ -297,7 +348,7 @@ def test_umi_stochastic_fallback():
 
 
 # ---------------------------------------------------------------- handover KPIs
-def test_handover_breakdown_consistent_and_sm4_forces_ho():
+def test_handover_breakdown_consistent_and_sleep_forces_ho():
     sim = ORANSystemSimulator(SimConfig.from_dict(SMALL), seed=3)
     S = sim.S
     tot = dict(handovers=0, ho_mobility=0, ho_forced=0, ho_intra_site=0, ho_inter_site=0, ho_pingpong=0)
@@ -311,13 +362,13 @@ def test_handover_breakdown_consistent_and_sm4_forces_ho():
         assert m["ho_pingpong"] <= m["handovers"]
     assert sim.ue_handovers.sum() == tot["handovers"]
 
-    # switch off the most loaded (controllable) sector: its UEs must be handed over (forced) or dropped
+    # put the most loaded (controllable) sector to sleep: its UEs must be handed off (forced) or dropped
     load = np.bincount(sim.serving[sim.serving >= 0], minlength=S)
     s = int(sim.ctrl[np.argmax(load[sim.ctrl])])
     n_on_s = int(np.sum(sim.serving == s))
     assert n_on_s > 0
     a = np.zeros(S, int)
-    a[s] = 4
+    a[s] = 3
     m = sim.step(a)
     assert m["ho_forced"] + m["rlf"] >= n_on_s
     assert m["ho_out_sector"][s] >= m["ho_forced"] > 0

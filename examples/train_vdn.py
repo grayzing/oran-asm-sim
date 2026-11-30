@@ -4,7 +4,7 @@
     python examples/train_vdn.py --preset fast --iters 60 --runners 4
     python examples/train_vdn.py --eval-only --checkpoint results/vdn/checkpoint
 
-One agent per O-RU (one per site), MultiDiscrete([5] * 3) sleep commands for its three sectors. All
+One agent per O-RU (one per site), MultiDiscrete([4] * 3) sleep commands for its three sectors. All
 O-RUs share one LSTM Q-network with one Q-head per sector; the team TD error is taken on
 Q_tot = sum_i Q_i, with Q_i the sum of O-RU i's sector heads. After training, the greedy policy is compared with the
 non-learning baselines on held-out seeds.
@@ -19,7 +19,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from oran_asm_sim import ORanASMMultiAgentEnv  # noqa: E402
-from oran_asm_sim.baselines import AlwaysOn, FixedASM, LoadThresholdSM4, run_policy  # noqa: E402
+from oran_asm_sim.baselines import AlwaysOn, FixedASM, LoadThresholdSleep, run_policy  # noqa: E402
 from oran_asm_sim.config import PRESETS  # noqa: E402
 
 EVAL_KEYS = ("reward", "power_norm", "qos_violation_frac", "outage_frac", "drop_frac")
@@ -76,7 +76,7 @@ def evaluate(args, ckpt_dir):
 
     module = RLModule.from_checkpoint(os.path.join(ckpt_dir, "learner_group", "learner", "rl_module", TEAM_POLICY))
     ma = ORanASMMultiAgentEnv(env_config(args))
-    policies = [AlwaysOn(), FixedASM(1), FixedASM(2), FixedASM(3), LoadThresholdSM4(), DRQNPolicy(module, ma)]
+    policies = [AlwaysOn(), FixedASM(1), FixedASM(2), FixedASM(3), LoadThresholdSleep(), DRQNPolicy(module, ma)]
     print(f"\nheld-out evaluation: hours {args.eval_hours}, {args.eval_steps} steps each")
     print(f"{'policy':24s}" + "".join(f"{k:>20s}" for k in EVAL_KEYS))
     for p in policies:

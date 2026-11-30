@@ -12,14 +12,23 @@ Time structure
 
 Per-sector sleep command (action)
 ---------------------------------
-0      : no ASM - sector stays active (idle at signalling load between bursts)
-1,2,3  : opportunistic SMk - sector stays on air, but enters SMk in every idle
-         gap long enough (>= Table I minimum sleep). Gaps are delimited by
-         traffic bursts and by SSB transmissions (20 ms). Waking up for a
-         traffic burst costs the Table I activation time (service delay).
-4      : SM4 - cell switch-off: deactivation 0.5 s -> deep sleep -> activation
-         0.5 s when any other command is given. UEs are handed over at once;
-         no SSB is transmitted while in SM4.
+0      : ACTIVE - the sector is on air (idle at signalling load between bursts).
+1,2,3  : SMk - the sector is put to sleep in SMk ([USMAN25] Table I / VI; SM4 is
+         out of scope). When sector i is commanded into SMk:
+
+             L <- UEs served by i
+             for u in L: hand u off to the on-air sector j != i with the best RSRP
+             put i into SMk
+
+         The hand-off happens at the start of the decision step; then i takes the
+         Table I deactivation time (35.5 us / 0.5 ms / 5 ms) to reach SMk and stays
+         there (off air, no SSB, P = P_SMk) while the command holds. A later
+         ACTIVE command wakes it with the Table I activation time; during it the
+         sector is attachable but cannot transmit. A different SMk' while asleep
+         re-enters the new level (deactivation time of SMk').
+
+Cell states (``sim.state``): 0 on, 1 deactivating, 2 asleep (in SM ``sim.sleep_level``),
+3 activating. Sectors in 0 and 3 are *on air* (UEs can attach); 1 and 2 are not.
 
 Heterogeneous network (``cfg.hetnet``, on by default)
 -----------------------------------------------------
@@ -44,8 +53,11 @@ from .power import ASM_TIMING, ORUPowerModel, SectorPowerModel
 from .scheduler import pf_schedule
 from .traffic import FTP3Traffic
 
-ON, DEACT, OFF, ACT = 0, 1, 2, 3
-STATE_NAMES = ("on", "deactivating", "sm4", "activating")
+ON, DEACT, SLEEP, ACT = 0, 1, 2, 3
+STATE_NAMES = ("on", "deactivating", "asleep", "activating")
+SLEEP_LEVELS = (1, 2, 3)                                    # SM1..SM3 (SM4 is out of scope)
+T_DEACT = np.array([0.0] + [ASM_TIMING[k][0] for k in SLEEP_LEVELS])   # indexed by command 0..3
+T_ACT = np.array([0.0] + [ASM_TIMING[k][2] for k in SLEEP_LEVELS])
 
 
 class ORANSystemSimulator:
@@ -112,9 +124,8 @@ class ORANSystemSimulator:
         self.state = np.full(S, ON)
         self.last_actions = np.zeros(S, int)        # commands in force (always-on sectors: 0)
         self.timer = np.zeros(S)
-        self.asm_level = np.zeros(S, int)
+        self.sleep_level = np.zeros(S, int)         # SM level being entered / held / left (0 when on)
         self.util = np.zeros(S)
-        self.can_sleep_prev = np.zeros(S, bool)
         self.state_age = np.zeros(S)
         self.streams = np.full(S, float(r.max_layers))
         self.mod_bits = np.full(S, 6.0)
@@ -135,23 +146,31 @@ class ORANSystemSimulator:
     def period_multiplier(self) -> float:
         return self.cfg.mobility.periods[self.mob.period].traffic_multiplier
 
+    @property
+    def on_air(self) -> np.ndarray:
+        """[S] sectors UEs can attach to (on, or activating)."""
+        return (self.state == ON) | (self.state == ACT)
+
     def _apply_actions(self, actions):
         a = np.asarray(actions, int).reshape(-1)
         assert a.shape[0] == self.S, f"expected {self.S} actions, got {a.shape[0]}"
+        if np.any((a < 0) | (a > len(SLEEP_LEVELS))):
+            raise ValueError(f"sleep commands must be 0 (ACTIVE) or 1..3 (SM1..SM3), got {np.unique(a)}")
         a = np.where(self.controllable, a, 0)          # always-on tiers (macro) ignore commands
         self.last_actions = a.copy()
-        td4, _, ta4 = ASM_TIMING[4]
         prev = self.state.copy()
-        off_cmd = a == 4
-        # -> SM4
-        go_off = off_cmd & ((self.state == ON) | (self.state == ACT))
-        self.timer[go_off] = td4
-        self.state[go_off] = DEACT
-        # -> wake up
-        wake = ~off_cmd & ((self.state == OFF) | (self.state == DEACT))
-        self.timer[wake] = ta4 + np.where(self.state[wake] == DEACT, self.timer[wake], 0.0)
+        awake = self.on_air
+        asleep = ~awake
+        # ACTIVE -> SMk (also aborts a running activation), or SMk -> SMk'
+        go = (a > 0) & (awake | (self.sleep_level != a))
+        self.timer[go] = T_DEACT[a[go]]
+        self.state[go] = DEACT
+        self.sleep_level[go] = a[go]
+        # SMk -> ACTIVE (an unfinished deactivation is completed first)
+        wake = (a == 0) & asleep
+        self.timer[wake] = T_ACT[self.sleep_level[wake]] + np.where(self.state[wake] == DEACT,
+                                                                     self.timer[wake], 0.0)
         self.state[wake] = ACT
-        self.asm_level = np.where(off_cmd, 0, np.clip(a, 0, 3))
         self.state_age = np.where(self.state != prev, 0.0, self.state_age)
 
     # ------------------------------------------------------------------ #
@@ -164,13 +183,14 @@ class ORANSystemSimulator:
             ok &= on[None, :]
         return np.where(ok, rsrp + self.rsrp_offset[None, :], -np.inf)
 
-    def _associate(self, G, acc=None):
-        """RSRP association with hysteresis. Returns the number of handovers; if ``acc`` is
-        given, the handover breakdown is accumulated into it:
+    def _associate(self, G, acc=None, ues=None):
+        """RSRP association with hysteresis. Only the UEs in the mask ``ues`` (default: all)
+        are (re-)associated. Returns the number of handovers; if ``acc`` is given, the
+        handover breakdown is accumulated into it:
 
         ho_mobility  serving cell still on, a neighbour is better by > hysteresis (or the
                      serving RSRP fell below ``rsrp_min_dbm``) - A3-style radio-triggered HO
-        ho_forced    serving cell left the ON state (SM4 deactivation) - ASM-induced HO
+        ho_forced    serving cell was put to sleep (SMk command) - ASM-induced hand-off
         ho_intra / ho_inter   target on the same / a different site
         ho_pingpong  HO back to the previous cell within ``ho_pingpong_window_s``
         rlf          connected UE lost all coverage (no cell above ``rsrp_min_dbm``)
@@ -178,7 +198,7 @@ class ORANSystemSimulator:
         ho_out_sec / ho_in_sec  per-sector source / target counts
         """
         r = self.cfg.radio
-        on = self.state == ON
+        on = self.on_air
         metric = self._selection_metric(G, on)
         ar = np.arange(self.U)
         best = np.argmax(metric, 1)
@@ -189,6 +209,8 @@ class ORANSystemSimulator:
         keep = cur_ok & np.isfinite(cur_v) & (best_v < cur_v + r.ho_hysteresis_db)
         new = np.where(keep, cur, best)
         new = np.where(np.isfinite(metric[ar, new]), new, -1)
+        if ues is not None:
+            new = np.where(ues, new, cur)
         is_ho = (cur >= 0) & (new >= 0) & (new != cur)
         ho = int(is_ho.sum())
         if ho:
@@ -216,25 +238,36 @@ class ORANSystemSimulator:
         self.serving = new
         return ho
 
+    def _sleep_handoff(self, acc):
+        """Hand off every UE of a sector that was just put to sleep to the on-air sector
+        j != i with the best RSRP (the cell-selection metric, incl. the tier CRE offset).
+        UEs with no on-air sector above ``rsrp_min_dbm`` lose their connection (RLF)."""
+        if self.G is None:
+            return 0
+        cur = self.serving
+        orphan = (cur >= 0) & ~self.on_air[np.maximum(cur, 0)]
+        if not orphan.any():
+            return 0
+        return self._associate(self.G, acc, ues=orphan)
+
     # ------------------------------------------------------------------ #
     def step(self, actions) -> Dict[str, np.ndarray]:
         cfg, r, pw = self.cfg, self.cfg.radio, self.power
         S, U, B, dt = self.S, self.U, self.B, self.dt_mini
-        self._apply_actions(actions)
         P_idle = pw.p_idle                                          # [S]
         mix = cfg.power.transition_mix
-        P_sm = np.stack([P_idle] + [pw.sleep_power[k] for k in (1, 2, 3, 4)], 1)   # [S, 5]
+        P_sm = np.stack([P_idle] + [pw.sleep_power[k] for k in SLEEP_LEVELS], 1)   # [S, 4]
         P_tr = mix * P_idle[:, None] + (1 - mix) * P_sm             # transition power per level
         ar_s = np.arange(S)
-        t_d = np.array([0.0] + [ASM_TIMING[k][0] for k in (1, 2, 3)])
-        t_a = np.array([0.0] + [ASM_TIMING[k][2] for k in (1, 2, 3)])
 
         acc = dict(energy=np.zeros(S), served=np.zeros(U), offered=np.zeros(U), dropped=0.0,
                    outage=0.0, qos=0.0, ho=0, busy=np.zeros(S), sleep_t=np.zeros(S),
-                   occ7=np.zeros((S, 7)), wake_lat=np.zeros(S), n_bursts=np.zeros(S),
-                   served_sec=np.zeros(S), blocked=0.0,
+                   occ=np.zeros((S, 6)), served_sec=np.zeros(S), blocked=0.0,
                    ho_mobility=0, ho_forced=0, ho_intra=0, ho_inter=0, ho_pingpong=0, rlf=0,
                    reconnect=0, ho_out_sec=np.zeros(S, int), ho_in_sec=np.zeros(S, int))
+        # sleep commands: sectors put to sleep hand their UEs off first, then deactivate
+        self._apply_actions(actions)
+        self._sleep_handoff(acc)
         demand_mask = np.zeros(U, bool)
 
         ls_every = max(1, cfg.env.n_mini // max(1, cfg.env.ls_updates_per_step))
@@ -268,7 +301,7 @@ class ORANSystemSimulator:
             demand_mask |= self.backlog > 0
 
             # ---------------- interference (load-coupled, per-RBG activity)
-            on = self.state == ON
+            on = self.on_air
             act = np.where(on, np.maximum(self.util, cfg.power.signalling_load), 0.0)
             self.act_last = act
             mask = ((self.rng.random((S, B)) < act[:, None]) & self.rbg_valid).astype(float)
@@ -305,12 +338,10 @@ class ORANSystemSimulator:
                                                   overhead=self.overhead[si])
                 rates = bits_slot * self.slots_per_mini[si][:, None]
 
-            # ---------------- ASM-aware available service time
-            arr_s = np.bincount(serv[cov], weights=(n_files[cov] > 0).astype(float), minlength=S)
-            lvl = np.where(on, self.asm_level, 0)
-            n_t_est = arr_s * (1.0 - np.clip(self.util, 0, 1))
-            wake_frac = np.where(self.can_sleep_prev & (lvl > 0), n_t_est * t_a[lvl] / dt, 0.0)
-            t_avail = np.where(on, np.clip(1.0 - wake_frac, 0.2, 1.0), 0.0)
+            # ---------------- available service time (an activating sector serves once awake)
+            frac = np.clip(self.timer / dt, 0.0, 1.0)              # transition share of this mini-period
+            waking = self.state == ACT
+            t_avail = np.where(on, np.where(waking, 1.0 - frac, 1.0), 0.0)
 
             # ---------------- PF scheduling
             served = np.zeros(U)
@@ -338,55 +369,37 @@ class ORANSystemSimulator:
             acc["served"] += served
             acc["served_sec"] += np.bincount(serv[cov], weights=served[cov], minlength=S)
 
-            # ---------------- energy integration
+            # ---------------- energy integration (ON / DEACT -> SLEEP / SLEEP / ACT -> ON)
             idle = np.where(on, np.maximum(t_avail - busy, 0.0), 0.0)   # fraction of dt
-            wake = np.where(on, 1.0 - t_avail, 0.0)
             p_busy = pw.active(np.ones(S), self.streams, self.mod_bits)
-            n_ssb = idle * dt / cfg.power.ssb_period_s
-            n_t = n_t_est * (lvl > 0)
-            n_g = n_ssb + n_t
-            gbar = np.where(n_g > 0, idle * dt / np.maximum(n_g, 1e-12), 0.0)
-            can = (lvl > 0) & (gbar >= (t_d[lvl] + t_a[lvl])) & on
+            lvl = self.sleep_level
             P_tr_l, P_sm_l = P_tr[ar_s, lvl], P_sm[ar_s, lvl]
-            e_sleep_ssb = n_ssb * ((t_d[lvl] + t_a[lvl]) * P_tr_l + (gbar - t_d[lvl] - t_a[lvl]) * P_sm_l)
-            e_sleep_trf = n_t * (t_d[lvl] * P_tr_l + (gbar - t_d[lvl]) * P_sm_l)
-            e_idle_on = np.where(can, e_sleep_ssb + e_sleep_trf + wake * dt * P_tr_l,
-                                 (idle + wake) * dt * P_idle)
-            sleep_t = np.where(can, n_ssb * (gbar - t_d[lvl] - t_a[lvl]) + n_t * (gbar - t_d[lvl]), 0.0)
-            e_on = busy * dt * p_busy + e_idle_on
-
-            # SM4 state machine (DEACT -> OFF, ACT -> ON)
-            frac = np.clip(self.timer / dt, 0.0, 1.0)
-            P_sm4, P_tr4 = P_sm[:, 4], P_tr[:, 4]
-            e_deact = dt * (frac * P_tr4 + (1 - frac) * P_sm4)
-            e_act = dt * (frac * P_tr4 + (1 - frac) * P_idle)
-            energy = np.select([self.state == ON, self.state == DEACT, self.state == OFF, self.state == ACT],
-                               [e_on, e_deact, dt * P_sm4, e_act])
-            sleep_t = sleep_t + np.select([self.state == DEACT, self.state == OFF],
-                                          [(1 - frac) * dt, np.full(S, dt)], 0.0)
+            e_on = dt * (busy * p_busy + idle * P_idle)
+            e_deact = dt * (frac * P_tr_l + (1 - frac) * P_sm_l)
+            e_act = e_on + dt * frac * P_tr_l
+            st = self.state
+            energy = np.select([st == ON, st == DEACT, st == SLEEP, st == ACT],
+                               [e_on, e_deact, dt * P_sm_l, e_act])
+            sleep_t = np.select([st == DEACT, st == SLEEP], [(1 - frac) * dt, np.full(S, dt)], 0.0)
             acc["energy"] += energy
             acc["busy"] += busy * dt
             acc["sleep_t"] += sleep_t
-            occ_col = np.where(on, lvl, 3 + self.state)        # 0..3 = on@SMk, 4 deact, 5 sm4, 6 act
-            occ_col = np.minimum(occ_col, 6)
-            acc["occ7"] += np.eye(7)[occ_col] * dt
-            acc["wake_lat"] += np.where(can, n_t * t_a[lvl], 0.0)
-            acc["n_bursts"] += np.where(on, arr_s, 0.0)
+            occ_col = np.select([st == ON, st == DEACT, st == SLEEP], [0, 1, 1 + lvl], 5)
+            acc["occ"] += np.eye(6)[occ_col] * dt     # on, deact, SM1, SM2, SM3, act
 
-            in_tr = (self.state == DEACT) | (self.state == ACT)
+            in_tr = (st == DEACT) | (st == ACT)
             self.timer = np.where(in_tr, self.timer - dt, self.timer)
             done = in_tr & (self.timer <= 1e-9)
-            self.state = np.where(done & (self.state == DEACT), OFF, self.state)
-            self.state = np.where(done & (self.state == ACT), ON, self.state)
+            self.state = np.where(done & (st == DEACT), SLEEP, st)
+            self.state = np.where(done & (st == ACT), ON, self.state)
+            self.sleep_level = np.where(self.state == ON, 0, self.sleep_level)
             self.state_age += dt
 
             self.util = busy
-            self.can_sleep_prev = can
 
             # ---------------- QoS bookkeeping
             q_delay = np.where(self.backlog > 0, self.backlog / np.maximum(self.pf_avg, 1e3), 0.0)
-            wl = np.where(cov, np.where(self.can_sleep_prev[sidx], t_a[lvl][sidx], 0.0), 0.0)
-            viol = cov & (self.backlog > 0) & (q_delay + wl > cfg.traffic.delay_budget_s)
+            viol = cov & (self.backlog > 0) & (q_delay > cfg.traffic.delay_budget_s)
             acc["qos"] += viol.mean()
             acc["outage"] += (~cov).mean()
             self.t += dt
@@ -420,8 +433,9 @@ class ORANSystemSimulator:
             ue_tput_mean_bps=float(tput[dem].mean()) if dem.any() else 0.0,
             ue_tput_p5_bps=float(np.percentile(tput[dem], 5)) if dem.any() else 0.0,
             util_sector=acc["busy"] / T, sleep_frac_sector=acc["sleep_t"] / T,
-            occupancy_sector=acc["occ7"] / T,            # cols: noASM, SM1, SM2, SM3, deact, SM4, act
-            wake_latency_s=acc["wake_lat"].sum() / max(acc["n_bursts"].sum(), 1.0),
+            occupancy_sector=acc["occ"] / T,             # cols: on, deact, SM1, SM2, SM3, act
+            # share of the controllable sectors' time spent asleep (SM1..SM3, excl. transitions)
+            sleep_frac=float(acc["sleep_t"][self.controllable].sum() / max(self.controllable.sum() * T, 1e-9)),
             backlog_bits=self.backlog.sum(),
             n_ue_sector=n_ue_sector,
             state_sector=self.state.copy(),

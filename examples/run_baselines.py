@@ -21,12 +21,12 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from oran_asm_sim import ORanASMEnv  # noqa: E402
-from oran_asm_sim.baselines import AlwaysOn, FixedASM, LoadThresholdSM4, run_policy  # noqa: E402
+from oran_asm_sim.baselines import AlwaysOn, FixedASM, LoadThresholdSleep, run_policy  # noqa: E402
 from oran_asm_sim.config import PRESETS  # noqa: E402
 
-ALL = [AlwaysOn(), FixedASM(1), FixedASM(2), FixedASM(3), LoadThresholdSM4()]
+ALL = [AlwaysOn(), FixedASM(1), FixedASM(2), FixedASM(3), LoadThresholdSleep()]
 KEYS = ("power_total_w", "power_fixed_w", "power_ctrl_w", "offered_bps", "served_bps", "qos_violation_frac", "outage_frac",
-        "blocked_frac", "drop_frac", "wake_latency_s", "ue_tput_mean_bps", "ue_tput_p5_bps",
+        "blocked_frac", "drop_frac", "sleep_frac", "ue_tput_mean_bps", "ue_tput_p5_bps",
         "handovers", "ho_mobility", "ho_forced", "ho_intra_site", "ho_inter_site", "ho_pingpong",
         "rlf", "ho_rate_per_ue_s", "reward")
 
@@ -90,7 +90,7 @@ def main():
             served_over_offered=float(sum(x["served_bps"] for x in hours) / sum(x["offered_bps"] for x in hours)),
             macro_energy_kwh_per_day=float(sum(x.get("power_fixed_w", 0.0) for x in hours) / 1e3),
             mmwave_energy_kwh_per_day=float(sum(x.get("power_ctrl_w", 0.0) for x in hours) / 1e3),
-            mean_wake_latency_ms=float(1e3 * np.mean([x["wake_latency_s"] for x in hours])),
+            mean_sleep_frac=float(np.mean([x["sleep_frac"] for x in hours])),
             ue_tput_mean_mbps=float(np.mean([x["ue_tput_mean_bps"] for x in hours]) / 1e6),
             ue_tput_p5_mbps=float(np.mean([x["ue_tput_p5_bps"] for x in hours]) / 1e6),
             # per-step means x steps/hour (1 s decisions) -> HOs per simulated hour, averaged over the day
@@ -139,7 +139,7 @@ def main():
     plot_kpis(res, env, args)
 
     env2 = ORanASMEnv({"env": {"seed": args.seed, "start_hour": 3.0, "warmup_s": 60}})
-    cmd = LoadThresholdSM4()(env2)
+    cmd = LoadThresholdSleep()(env2)
     env2.step(cmd)
     cmd_all = np.zeros(env2.sim.S, int)               # macro sectors: always on
     cmd_all[env2.ctrl] = cmd
