@@ -16,7 +16,10 @@ viz = ["matplotlib>=3.6"]
 dev = ["pytest"]
 
 [tool.setuptools]
-packages = ["oran_asm_sim", "oran_asm_sim.vdn"]
+packages = ["oran_asm_sim", "oran_asm_sim.vdn", "oran_asm_sim.gui"]
+
+[tool.setuptools.package-data]
+"oran_asm_sim.gui" = ["static/*.html"]
 
 [tool.pytest.ini_options]
 filterwarnings = ["ignore:.*SYNTHETIC.*:UserWarning"]

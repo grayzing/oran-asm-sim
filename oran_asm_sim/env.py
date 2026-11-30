@@ -1,10 +1,13 @@
 """Gymnasium environments for per-sector O-RU ASM control.
 
 * :class:`ORanASMEnv` - single-agent (centralised rApp/xApp view). Observation
-  is a flat ``Box`` (or ``Dict``), action is ``MultiDiscrete([5] * n_ctrl)``.
+  is a flat ``Box`` (or ``Dict``), action is ``MultiDiscrete([4] * n_ctrl)``.
 * :class:`ORanASMMultiAgentEnv` - RLlib ``MultiAgentEnv`` with one agent per
   controllable O-RU (one per site), each controlling the sleep commands of its 3
-  sectors with a ``MultiDiscrete([5] * 3)`` action.
+  sectors with a ``MultiDiscrete([4] * 3)`` action.
+
+Sleep commands per sector: 0 = ACTIVE, 1..3 = SM1..SM3. A sector put to sleep first
+hands its UEs off to the best-RSRP on-air sector (see :mod:`oran_asm_sim.simulator`).
 
 In the default HetNet topology the always-on macro O-RU is not an agent: only the
 mmWave sectors (``sim.ctrl``) appear in the action space and in the per-sector
@@ -22,10 +25,10 @@ from ._compat import Env, MultiAgentEnv, spaces
 from .config import SimConfig
 from .simulator import ORANSystemSimulator
 
-N_LEVELS = 5
+N_LEVELS = 4                     # ACTIVE, SM1, SM2, SM3
 SECTOR_FEATURES = (
     "util", "n_ue", "backlog", "offered", "served", "power", "sinr", "sleep_frac",
-    "pot_demand", "cmd0", "cmd1", "cmd2", "cmd3", "cmd4", "st_on", "st_deact", "st_sm4", "st_act",
+    "pot_demand", "cmd0", "cmd1", "cmd2", "cmd3", "st_on", "st_deact", "st_sleep", "st_act",
 )
 GLOBAL_FEATURES = ("hour_sin", "hour_cos", "outage", "qos", "macro_util", "macro_ue_frac")
 CAP_REF_BPS = 500e6
@@ -58,6 +61,9 @@ class ORanASMEnv(Env):
         self.ctrl = self.sim.ctrl                    # controllable sector indices (into sim.S)
         self.S = len(self.ctrl)                      # action dimension
         self.action_levels = np.asarray(self.cfg.env.action_set, int)
+        if self.action_levels.size == 0 or np.any((self.action_levels < 0) | (self.action_levels >= N_LEVELS)):
+            raise ValueError(f"env.action_set must be a subset of 0..{N_LEVELS - 1} "
+                             f"(0=ACTIVE, 1..3=SM1..SM3), got {tuple(self.action_levels)}")
         self.action_space = spaces.MultiDiscrete([len(self.action_levels)] * self.S)
         F, Gf = len(SECTOR_FEATURES), len(GLOBAL_FEATURES)
         if self.cfg.env.obs_mode == "dict":
@@ -87,8 +93,8 @@ class ORanASMEnv(Env):
         pot = np.bincount(sim.best_sector_if_all_on(), minlength=Sa)[c]
         f[:, 8] = np.clip(pot / (2 * ups), 0, 2)
         ar = np.arange(self.S)
-        f[ar, 9 + np.clip(self._last_cmd[c], 0, 4)] = 1.0
-        f[ar, 14 + sim.state[c]] = 1.0
+        f[ar, 9 + self._last_cmd[c]] = 1.0
+        f[ar, 9 + N_LEVELS + sim.state[c]] = 1.0
         return f
 
     def global_features(self) -> np.ndarray:
@@ -143,7 +149,15 @@ class ORanASMEnv(Env):
                 "served_bps", "drop_frac", "blocked_frac", "outage_frac", "qos_violation_frac", "handovers",
                 "ho_mobility", "ho_forced", "ho_intra_site", "ho_inter_site", "ho_pingpong",
                 "ho_pingpong_frac", "rlf", "reconnects", "ho_rate_per_ue_s",
-                "ue_tput_mean_bps", "ue_tput_p5_bps", "wake_latency_s", "backlog_bits")
+                "ue_tput_mean_bps", "ue_tput_p5_bps", "sleep_frac", "backlog_bits",
+                # RAN slicing (arrays in slice order eMBB, URLLC, mMTC; URLLC latency NaN if no packet
+                # was delivered in the step)
+                "slicing_enabled", "n_ue_slice", "offered_slice_bps", "served_slice_bps", "drop_frac_slice",
+                "qos_violation_frac_slice", "urllc_latency_mean_s", "urllc_latency_p50_s",
+                "urllc_latency_p99_s", "urllc_latency_max_s", "urllc_latency_viol_frac",
+                "urllc_pkts_delivered", "urllc_queued_pkts", "urllc_hol_delay_max_s",
+                "mmtc_devices", "mmtc_connected", "mmtc_connected_mean", "mmtc_connected_frac",
+                "mmtc_connected_per_km2")
         return {k: m[k] for k in keys if k in m}
 
     def render(self):
@@ -162,7 +176,7 @@ class ORanASMEnv(Env):
 # --------------------------------------------------------------------------- #
 ORU_KPIS = ("demand", "sinr", "throughput")
 POOL_OPS = ("mean", "std", "min", "max")
-STATE_EXTRAS = ("st_on", "st_deact", "st_sm4", "st_act", "cmd0", "cmd1", "cmd2", "cmd3", "cmd4")
+STATE_EXTRAS = ("st_on", "st_deact", "st_sleep", "st_act", "cmd0", "cmd1", "cmd2", "cmd3")
 
 
 class ORanASMMultiAgentEnv(MultiAgentEnv):
@@ -184,8 +198,8 @@ class ORanASMMultiAgentEnv(MultiAgentEnv):
     * ``ma_obs_mode="set"``: the raw KPI sets, ``{"ue": [3,K,3], "mask": [3,K],
       "oru": [3, 1 + extras]}``; the top-``max_ues`` UEs by demand are kept per sector.
 
-    The associated UEs of a sector that is not on air (SM4 or transitioning) are the
-    UEs that would select it as best server if it were on, with SINR evaluated towards
+    The associated UEs of a sector that is not on air (asleep in SMk or deactivating) are
+    the UEs that would select it as best server if it were on, with SINR evaluated towards
     that sector.
 
     ``oru_state_features=True`` (default) appends each sector's cell state and last
@@ -261,7 +275,7 @@ class ORanASMMultiAgentEnv(MultiAgentEnv):
         KPIs = demand, SINR, throughput."""
         sim, m = self.core.sim, self.core.sim.last
         T = self.core.cfg.env.decision_interval_s
-        on = sim.state == 0
+        on = sim.on_air
         u_srv = np.where(sim.serving >= 0)[0]
         s_srv = sim.serving[u_srv]
         best = sim.best_sector_if_all_on()
@@ -287,8 +301,8 @@ class ORanASMMultiAgentEnv(MultiAgentEnv):
         if self.state_feats:
             st = np.zeros((S, 4), np.float32)
             st[np.arange(S), sim.state] = 1
-            cmd = np.zeros((S, 5), np.float32)
-            cmd[np.arange(S), np.clip(self.core._last_cmd, 0, 4)] = 1
+            cmd = np.zeros((S, N_LEVELS), np.float32)
+            cmd[np.arange(S), self.core._last_cmd] = 1
             f += [st, cmd]
         return np.concatenate(f, 1).astype(np.float32)
 
@@ -325,7 +339,7 @@ class ORanASMMultiAgentEnv(MultiAgentEnv):
             np.maximum.at(mx, sec, x)
             pooled += [mean, std, np.where(has, mn, 0.0), np.where(has, mx, 0.0)]
         ups = max(self.core.sim.U / S, 1.0)
-        on_pair = self.core.sim.state[sec] == 0
+        on_pair = self.core.sim.on_air[sec]
         pooled += [np.clip(cnt / (2 * ups), 0, 2),
                    np.log10(1 + np.bincount(sec, weights=demand_bps[ue], minlength=S)) / 9.0,
                    np.log10(1 + np.bincount(sec, weights=np.where(on_pair, srv[ue], 0.0), minlength=S)) / 9.0]

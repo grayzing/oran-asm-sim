@@ -41,11 +41,14 @@ def _pf_alloc(serv, rates, avg, active, n_sec, n_virtual=8):
 
 
 def pf_schedule(serv, rates, backlog, pf_avg, t_avail, n_sec, rng=None, max_passes=4,
-                mini_s=0.1, n_virtual=8):
+                mini_s=0.1, n_virtual=8, trace=None):
     """
     serv     [U] serving sector (>=0)        rates  [U,B] bits per full mini-period per RBG
     backlog  [U] bits                        pf_avg [U] bps (PF averaged throughput)
     t_avail  [S] fraction of the mini-period available for data (wake-up overheads removed)
+    trace    optional list; per pass, (start [S], duration [S], got [U]) is appended: in that pass
+             UE u receives got[u] bits linearly over [start, start + duration] of its sector's
+             available time (fractions of the mini-period). Used for per-packet latency.
     Returns served [U] bits, busy [S] fraction, prb_share [U] (fraction of RBG-time).
     """
     U, B = rates.shape
@@ -81,6 +84,8 @@ def pf_schedule(serv, rates, backlog, pf_avg, t_avail, n_sec, rng=None, max_pass
             dt = np.where(has, np.minimum(need, rem), 0.0)
             frac = np.where(need > 0, np.minimum(rem / np.maximum(need, 1e-12), 1.0), 0.0)
             got = np.where(ok, bl * frac[serv], 0.0)
+        if trace is not None:
+            trace.append((t_avail - rem, dt.copy(), got.copy()))
         served += got
         bl -= got
         share += win.sum(1) / B * dt[serv]

@@ -96,6 +96,7 @@ class Deployment:
     buildings_source: str = "none"
     site_tier: Optional[np.ndarray] = None     # [n_sites] tier index (HetNet: 0 = macro, 1 = mmWave)
     tier_names: Tuple[str, ...] = ("cell",)
+    buildings_path: Optional[str] = None       # building file the raster was made from (GUI overlay)
 
     def __post_init__(self):
         if self.site_tier is None:
@@ -475,9 +476,9 @@ def build_deployment(geo: GeometryConfig, radio: Optional[RadioConfig] = None,
         poly_xy = proj.to_xy(ring[:, 1], ring[:, 0])
 
     need_bld = geo.layout == "viewshed" or radio.los_model == "geometry" or geo.buildings_geojson
-    bld, source = None, "none"
+    bld, source, bld_path = None, "none", None
     if need_bld:
-        bld, source, _ = load_building_raster(geo, proj, area_min, area_max, (s, w, n, e))
+        bld, source, bld_path = load_building_raster(geo, proj, area_min, area_max, (s, w, n, e))
 
     center = proj.to_xy(*geo.center_latlon) if geo.center_latlon else np.zeros(2)
     placement = None
@@ -552,7 +553,8 @@ def build_deployment(geo: GeometryConfig, radio: Optional[RadioConfig] = None,
                       poi_weights=np.asarray([p.weight for p in in_box], float),
                       buildings=bld, area_polygon_xy=poly_xy, site_h=site_h,
                       site_tilt_deg=tilt, site_vis=site_vis, placement=placement, buildings_source=source,
-                      site_tier=site_tier, tier_names=tuple(t.name for t in tiers) or ("cell",))
+                      site_tier=site_tier, tier_names=tuple(t.name for t in tiers) or ("cell",),
+                      buildings_path=bld_path)
 
 
 def bbox_geojson(bbox, name="Downtown Los Angeles") -> dict:

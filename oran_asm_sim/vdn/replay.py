@@ -9,6 +9,7 @@ agent's own (+ shared) observation is stored, ``[..., :compact_dim]``; the neigh
 rebuilt by the Q-network from the static neighbour index, returned as ``nbr_idx`` [B, N, M]."""
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
@@ -21,6 +22,12 @@ from ray.rllib.utils.replay_buffers.base import ReplayBufferInterface
 
 AGENT_REWARDS = "agent_rewards"
 NBR_IDX = "nbr_idx"
+
+
+def _agent_order(agent_id):
+    """Natural sort key: ``oru_2`` < ``oru_10`` (trailing integer compared numerically)."""
+    m = re.match(r"^(.*?)(\d+)$", str(agent_id))
+    return (m.group(1), int(m.group(2))) if m else (str(agent_id), -1)
 
 
 class JointEpisodeReplayBuffer(ReplayBufferInterface):
@@ -60,7 +67,9 @@ class JointEpisodeReplayBuffer(ReplayBufferInterface):
             self._n -= len(old["actions"])
 
     def _add_chunk(self, eps: MultiAgentEpisode) -> None:
-        agents = [eps.agent_episodes[a] for a in sorted(eps.agent_episodes)]
+        # env order (oru_0, oru_1, ..., oru_10): nbr_idx holds env agent indices, so a plain string
+        # sort (oru_0, oru_1, oru_10, ...) would gather the wrong neighbours once N > 10
+        agents = [eps.agent_episodes[a] for a in sorted(eps.agent_episodes, key=_agent_order)]
         T = len(agents[0]) if agents else 0
         if any(len(a) != T for a in agents):
             raise ValueError("VDN requires all agents to act at every env step")

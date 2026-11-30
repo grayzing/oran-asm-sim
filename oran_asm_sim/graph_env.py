@@ -7,7 +7,7 @@ Local observation of O-RU i at decision step t (whiteboard model)::
 * ``Phi(i)``: energy efficiency of the whole O-RU, i.e. its aggregate DL throughput over the step
   divided by the power of its sectors (bits/J, log-scaled: ``log10(1 + EE) / 7``).
 * ``H_i``: the UEs associated with O-RU i: those served by one of its sectors, plus, for a sector
-  that is not on air (SM4 or transitioning), the UEs that would select it as best server if it were
+  that is not on air (asleep in SMk or deactivating), the UEs that would select it as best server if it were
   on. Each UE j contributes one row:
 
   - ``x_j``     estimated DL buffer of UE j (the traffic load), ``log10(1 + bits) / 9``, i.e. 1.0 = 1 Gb;
@@ -21,7 +21,8 @@ Local observation of O-RU i at decision step t (whiteboard model)::
   (the DeepSet) is learned inside the Q-network (:mod:`oran_asm_sim.vdn.gnn`).
 * ``U_ThptLim(i)``: per-sector utilisation (busy fraction of the step), i.e. how close each sector
   is to its throughput limit. Optional (``thpt_lim_feature``).
-* ``state(i)``: per-sector cell state (one-hot of on / deact / SM4 / act) and command in force
+* ``state(i)``: per-sector cell state (one-hot of on / deact / asleep / act) and command in force
+  (one-hot of ACTIVE / SM1 / SM2 / SM3)
   (one-hot). Optional (``oru_state_features``), plus |H_i| / max_ues.
 
 Observation sharing
@@ -57,7 +58,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from ._compat import spaces
-from .env import ORanASMMultiAgentEnv
+from .env import N_LEVELS, ORanASMMultiAgentEnv
 
 # TS 38.214 Table 5.2.2.1-2 (up to 64QAM): SINR [dB] at which CQI k (1..15) reaches 10 % BLER
 CQI_SINR_DB = np.array([-6.7, -4.7, -2.3, 0.2, 2.4, 4.3, 5.9, 8.1, 10.3, 11.7, 14.1, 16.3, 18.7, 21.0, 22.7])
@@ -157,7 +158,7 @@ class ORanASMGraphEnv(ORanASMMultiAgentEnv):
         e = self.core.cfg.env
         self.share_delay_steps, self.share_mini_offset, self.share_staleness_s = (
             latency_split(self.share_latency_s, e.decision_interval_s, e.n_mini) if M else (0, 0, 0.0))
-        oru_dim = 2 + (K3 if self.thpt_lim else 0) + (9 * K3 if self.state_feats else 0)
+        oru_dim = 2 + (K3 if self.thpt_lim else 0) + ((4 + N_LEVELS) * K3 if self.state_feats else 0)
         self.obs_layout = ObsLayout(max_ues=self.max_ues, ue_dim=len(UE_FEATURES) + K3, oru_dim=oru_dim,
                                     max_neighbors=M, has_shared_copy=bool(M) and self.share_staleness_s > 0)
         lay = self.obs_layout
@@ -179,7 +180,7 @@ class ORanASMGraphEnv(ORanASMMultiAgentEnv):
         averages over the step so far (per-UE throughput, per-sector served rate / power / busy
         fraction)."""
         sim, lay, N, K, K3 = self.core.sim, self.obs_layout, self.n_oru, self.max_ues, self.sectors_per_oru
-        on = sim.state == 0
+        on = sim.on_air
         u_srv = np.where(sim.serving >= 0)[0]
         best = sim.best_sector_if_all_on()
         u_pot = np.where(~on[best])[0]
@@ -212,7 +213,7 @@ class ORanASMGraphEnv(ORanASMMultiAgentEnv):
             g.append(sec_util[so])
         if self.state_feats:
             g.append(np.eye(4)[sim.state[so]].reshape(N, -1))
-            g.append(np.eye(5)[np.clip(sim.last_actions[so], 0, 4)].reshape(N, -1))
+            g.append(np.eye(N_LEVELS)[sim.last_actions[so]].reshape(N, -1))
         out = np.concatenate([ue_set.reshape(N, -1), mask, np.concatenate(g, 1)], 1)
         return np.clip(out, -1.0, 2.0).astype(np.float32)
 

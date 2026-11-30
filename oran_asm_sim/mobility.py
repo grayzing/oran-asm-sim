@@ -27,8 +27,10 @@ LOCAL, ROAM = 0, 1
 
 class TVCMobility:
     def __init__(self, cfg: MobilityConfig, dep, n_ue: int, rng: np.random.Generator,
-                 radio: RadioConfig):
+                 radio: RadioConfig, t_s: float = 0.0, static: np.ndarray = None):
         self.cfg, self.dep, self.n, self.rng, self.radio = cfg, dep, n_ue, rng, radio
+        # stationary UEs (e.g. mMTC sensors): placed like the others, but never start an epoch
+        self.static = np.zeros(n_ue, bool) if static is None else np.asarray(static, bool)
         self.lo, self.hi = dep.area_min.astype(float), dep.area_max.astype(float)
         self.size = self.hi - self.lo
         self.period_names = list(cfg.periods.keys())
@@ -52,7 +54,7 @@ class TVCMobility:
             else:
                 c = rng.uniform(self.lo + half, self.hi - half, (n_ue, 2))
             self.centers[name] = np.clip(c, self.lo + half, self.hi - half)
-        self.reset(0.0)
+        self.reset(t_s)                                 # initial positions for the period at t_s
 
     # ------------------------------------------------------------------ #
     def period_at(self, t_s: float) -> str:
@@ -81,6 +83,7 @@ class TVCMobility:
         self.remaining = np.zeros(n)
         tmax = np.where(self.mode == LOCAL, p.t_max_pause_local_s, p.t_max_pause_roam_s)
         self.pause_left = rng.uniform(0, tmax)
+        self.pause_left[self.static] = np.inf
         self.indoor = rng.random(n) < self.radio.paused_indoor_prob
 
     # ------------------------------------------------------------------ #
@@ -99,6 +102,16 @@ class TVCMobility:
             self.period = p_name
             self.comm = self.centers[p_name].copy()
             self.csize = self.cfg.periods[p_name].community_size_m
+            # UEs moving in a local epoch would otherwise be torus-wrapped into the new community
+            # (a teleport); in-flight transits aim at the old one. Both walk/drive to the new one.
+            lm = np.where(self.moving & (self.mode == LOCAL))[0]
+            if lm.size:
+                go = lm[self.transit[lm] | ~self._in_community(lm)]
+                if go.size:
+                    self.transit[go] = True
+                    self.target[go] = self.comm[go] + rng.uniform(-0.5, 0.5, (go.size, 2)) * self.csize
+                    self.remaining[go] = np.hypot(*(self.target[go] - self.xy[go]).T)
+                    self.speed[go] = self._speeds(go, np.ones(go.size, bool))
         p = self.cfg.periods[self.period]
 
         # ---------------- moving UEs
