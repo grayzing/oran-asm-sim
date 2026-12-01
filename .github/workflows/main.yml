@@ -1,0 +1,22 @@
+name: Sync Docs to Wiki
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main repository
+        uses: actions/checkout@v4
+
+      - name: Sync docs folder to Wiki
+        uses: cmbrose/github-docs-to-wiki@v0.20
+        with:
+          githubToken: ${{ secrets.GH_PAT }}
+          rootDocsFolder: 'docs'
+          convertRootReadmeToHomePage: true
