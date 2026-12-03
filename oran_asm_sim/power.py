@@ -107,6 +107,7 @@ class ORUPowerModel:
         self.p_ref = np.array([c[2] for c in _COMPONENTS])
         self.exp = np.array([c[3] for c in _COMPONENTS], float)
         self.off_from = np.array([c[4] for c in _COMPONENTS])
+        self._is_rf, self._is_du = self.unit == "RF", self.unit == "DU"
 
         # technology node scaling (identity at the 5 nm reference)
         dig = intrinsic_efficiency_gops_w(cfg.ref_node_nm) / intrinsic_efficiency_gops_w(cfg.node_nm)
@@ -172,8 +173,8 @@ class ORUPowerModel:
         """Active-state power for PRB load in [0,1], vectorised over sectors."""
         load = np.clip(np.asarray(load, float), 0.0, 1.0)
         comp = self._components(load, streams, mod_bits)
-        rf = comp[:, self.unit == "RF"].sum(1)
-        du = comp[:, self.unit == "DU"].sum(1)
+        rf = comp[:, self._is_rf].sum(1)
+        du = comp[:, self._is_du].sum(1)
         pa = self.pa_power(load)
         return PowerBreakdown(total=pa + rf + du, pa=pa, rf=rf, du=du)
 
@@ -205,14 +206,20 @@ class SectorPowerModel:
         self.p_full = np.array([m.p_full for m in self.models])[st]
         self.p_idle = np.array([m.p_idle for m in self.models])[st]
         self.sleep_power = {k: np.array([m.sleep_power[k] for m in self.models])[st] for k in (1, 2, 3, 4)}
+        self._sel = [(m, st == t) for t, m in enumerate(self.models) if np.any(st == t)]
 
     def active(self, load, streams=None, mod_bits=None) -> np.ndarray:
         """Total active-state power [S] (each sector with its own tier model)."""
         load = np.asarray(load, float)
         out = np.zeros(load.shape)
-        for t, m in enumerate(self.models):
-            sel = self.sector_tier == t
-            if sel.any():
-                out[sel] = m.active(load[sel], None if streams is None else np.asarray(streams)[sel],
-                                    None if mod_bits is None else np.asarray(mod_bits)[sel]).total
+        if load.shape != self.sector_tier.shape:                 # not a per-sector vector
+            for t, m in enumerate(self.models):
+                sel = self.sector_tier == t
+                if sel.any():
+                    out[sel] = m.active(load[sel], None if streams is None else np.asarray(streams)[sel],
+                                        None if mod_bits is None else np.asarray(mod_bits)[sel]).total
+            return out
+        for m, sel in self._sel:                                 # cached tier masks
+            out[sel] = m.active(load[sel], None if streams is None else np.asarray(streams)[sel],
+                                None if mod_bits is None else np.asarray(mod_bits)[sel]).total
         return out
