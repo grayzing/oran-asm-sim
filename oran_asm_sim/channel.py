@@ -70,7 +70,7 @@ def o2i_loss_db(rng, n, fc_ghz, high_loss_mask, return_parts=False):
     With ``return_parts`` returns (PL_tw + sigma_P * N(0,1), d_2D-in) so a
     geometric indoor distance can replace the random one."""
     l_glass = 2 + 0.2 * fc_ghz
-    l_irr = 23 + 0.3 * fc_ghz
+    l_irr = 25.4 + 0.11 * fc_ghz   # TR 38.901 v19.5.0 Table 7.4.3-1 (Rel-19 update, note 2)
     l_conc = 5 + 4 * fc_ghz
     low = 5 - 10 * np.log10(0.3 * 10 ** (-l_glass / 10) + 0.7 * 10 ** (-l_conc / 10))
     high = 5 - 10 * np.log10(0.7 * 10 ** (-l_irr / 10) + 0.3 * 10 ** (-l_conc / 10))
@@ -118,12 +118,15 @@ CQI_TABLES = {
 }
 
 
+# CQI index 0 (out of range) prepended: lookup tables indexed by searchsorted(thr, ., "right")
+_CQI_LUT = {k: (thr, np.concatenate([[0.0], eff]), np.concatenate([[0], mod]))
+            for k, (thr, eff, mod) in CQI_TABLES.items()}
+
+
 def sinr_to_eff(sinr_db, table="64QAM"):
-    thr, eff, mod = CQI_TABLES[table]
+    thr, eff0, mod0 = _CQI_LUT[table]
     idx = np.searchsorted(thr, sinr_db, side="right")       # CQI index, 0 = out of range
-    e = np.concatenate([[0.0], eff])[idx]
-    m = np.concatenate([[0], mod])[idx]
-    return e, m
+    return eff0[idx], mod0[idx]
 
 
 # --------------------------------------------------------------------------- #
@@ -229,17 +232,28 @@ def sample_mimo_channel(rng, n_ue, n_rbg, nr, nt, k_lin):
     """Rician/Rayleigh i.i.d. per RBG. k_lin: [n_ue] Rician K (0 -> Rayleigh)."""
     s = np.float32(1 / np.sqrt(2))
     z = rng.standard_normal((2, n_ue, n_rbg, nr, nt), dtype=np.float32)
-    hw = (s * z[0]) + 1j * (s * z[1])                  # complex64
+    # complex64 with re = s*z[0], im = s*z[1] (same values as (s*z[0]) + 1j*(s*z[1]), built
+    # by interleaving instead of a complex multiply-add)
+    ri = np.empty((n_ue, n_rbg, nr, nt, 2), np.float32)
+    np.multiply(s, z[0], out=ri[..., 0])
+    np.multiply(s, z[1], out=ri[..., 1])
+    hw = ri.view(np.complex64)[..., 0]
+    k_lin = np.asarray(k_lin, float)
     if np.any(k_lin > 0):
-        # rank-1 LOS component from random ULA angles (half-wavelength spacing)
+        # rank-1 LOS component from random ULA angles (half-wavelength spacing); the draws
+        # cover every UE (fixed RNG consumption), the mix only the UEs with K > 0 (for K = 0
+        # it is 0 * h_LOS + 1 * h_w == h_w exactly)
         st, sr = rng.uniform(-1, 1, (2, n_ue))
+        ph_all = rng.uniform(0, 2 * np.pi, (n_ue, n_rbg))
+        los = np.flatnonzero(k_lin > 0)
+        st, sr, kl = st[los], sr[los], k_lin[los]
         at = np.exp(1j * np.pi * np.arange(nt)[None, :] * st[:, None])
         ar = np.exp(1j * np.pi * np.arange(nr)[None, :] * sr[:, None])
-        ph = np.exp(1j * rng.uniform(0, 2 * np.pi, (n_ue, n_rbg)))
+        ph = np.exp(1j * ph_all[los])
         hl = ar[:, None, :, None] * at[:, None, None, :].conj() * ph[..., None, None]
-        a = np.sqrt(k_lin / (k_lin + 1))[:, None, None, None]
-        b = np.sqrt(1 / (k_lin + 1))[:, None, None, None]
-        hw = (a * hl + b * hw).astype(np.complex64)
+        a = np.sqrt(kl / (kl + 1))[:, None, None, None]
+        b = np.sqrt(1 / (kl + 1))[:, None, None, None]
+        hw[los] = (a * hl + b * hw[los]).astype(np.complex64)
     return hw
 
 

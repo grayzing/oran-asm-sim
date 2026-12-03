@@ -35,3 +35,8 @@ htmlcov/
 .env
 .env.*
 !.env.example
+
+# Downloaded 3GPP specs (re-create with .claude/tools/fetch_3gpp.py)
+.claude/references/
+.claude/worktrees/
+.claude/settings.local.json

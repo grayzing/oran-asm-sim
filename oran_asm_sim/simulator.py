@@ -50,6 +50,7 @@ delivery latency is measured; mMTC reports the number of connected (attached) de
 """
 from __future__ import annotations
 
+from time import perf_counter
 from typing import Dict, Optional
 
 import numpy as np
@@ -69,6 +70,31 @@ STATE_NAMES = ("on", "deactivating", "asleep", "activating")
 SLEEP_LEVELS = (1, 2, 3)                                    # SM1..SM3 (SM4 is out of scope)
 T_DEACT = np.array([0.0] + [ASM_TIMING[k][0] for k in SLEEP_LEVELS])   # indexed by command 0..3
 T_ACT = np.array([0.0] + [ASM_TIMING[k][2] for k in SLEEP_LEVELS])
+
+
+class _NullClock:
+    """No-op stage clock (default): ``step()`` calls ``lap`` at every stage boundary."""
+    __slots__ = ()
+
+    def lap(self, name):
+        pass
+
+
+class StageClock:
+    """Accumulates wall time per simulator stage. Enable with ``sim.stage_times = {}``;
+    ``step()`` then adds the seconds spent in each stage to that dict (see tools/bench)."""
+    __slots__ = ("acc", "t")
+
+    def __init__(self, acc):
+        self.acc, self.t = acc, perf_counter()
+
+    def lap(self, name):
+        t = perf_counter()
+        self.acc[name] = self.acc.get(name, 0.0) + (t - self.t)
+        self.t = t
+
+
+_NULL_CLOCK = _NullClock()
 
 
 class ORANSystemSimulator:
@@ -107,6 +133,8 @@ class ORANSystemSimulator:
         # over the (i_mini + 1) * dt_mini seconds elapsed so far. Used e.g. to snapshot observations
         # inside a decision step (observation-sharing latency, see graph_env.py).
         self.mini_hooks = []
+        # Optional per-stage wall-time accumulator {stage: seconds} (None = off, zero overhead)
+        self.stage_times = None
         self.reset(seed)
 
     def _setup_slicing(self):
@@ -177,6 +205,9 @@ class ORANSystemSimulator:
         self.mod_bits = np.full(S, 6.0)
         self.wb_sinr_db = np.full(U, -10.0)
         self.G = None
+        self._rsrp_cache = None                     # (G, rsrp + CRE offset, rsrp >= rsrp_min)
+        self._metric_cache = None                   # (G, on_air, selection metric)
+        self._assoc_last = (None, None)             # (metric, serving) after the last full association
         self.act_last = np.zeros(S)
         self.last = {}
         self.step_count = 0
@@ -220,14 +251,35 @@ class ORANSystemSimulator:
         self.state_age = np.where(self.state != prev, 0.0, self.state_age)
 
     # ------------------------------------------------------------------ #
+    def _rsrp_terms(self, G):
+        """(RSRP + CRE offset, RSRP >= rsrp_min) for G; cached while ``self.G`` is unchanged
+        (G only changes on a large-scale update, i.e. once per step by default)."""
+        c = self._rsrp_cache
+        if c is not None and c[0] is G:
+            return c[1], c[2]
+        rsrp = 10 * np.log10(np.maximum(G / 12.0, 1e-30)) + 30
+        terms = (rsrp + self.rsrp_offset[None, :], rsrp >= self.cfg.radio.rsrp_min_dbm)
+        if G is self.G:
+            self._rsrp_cache = (G, *terms)
+        return terms
+
     def _selection_metric(self, G, on=None):
         """Cell-selection metric [U,S]: RSRP per RE [dBm] + tier CRE offset for cells that
         are on and above ``rsrp_min_dbm``, -inf otherwise."""
-        rsrp = 10 * np.log10(np.maximum(G / 12.0, 1e-30)) + 30
-        ok = rsrp >= self.cfg.radio.rsrp_min_dbm
+        val, ok = self._rsrp_terms(G)
         if on is not None:
-            ok &= on[None, :]
-        return np.where(ok, rsrp + self.rsrp_offset[None, :], -np.inf)
+            ok = ok & on[None, :]
+        return np.where(ok, val, -np.inf)
+
+    def _assoc_metric(self, G, on):
+        """``_selection_metric(G, on)``, memoised on (G, on-air set). Shared: do not modify."""
+        c = self._metric_cache
+        if c is not None and c[0] is G and np.array_equal(c[1], on):
+            return c[2]
+        m = self._selection_metric(G, on)
+        if G is self.G:
+            self._metric_cache = (G, on.copy(), m)
+        return m
 
     def _associate(self, G, acc=None, ues=None):
         """RSRP association with hysteresis. Only the UEs in the mask ``ues`` (default: all)
@@ -245,7 +297,11 @@ class ORANSystemSimulator:
         """
         r = self.cfg.radio
         on = self.on_air
-        metric = self._selection_metric(G, on)
+        metric = self._assoc_metric(G, on)
+        if ues is None and metric is self._assoc_last[0] and self.serving is self._assoc_last[1]:
+            # Same metric and nobody moved since the last full association: it is idempotent
+            # (every UE sits on its argmax or a kept cell within hysteresis), so no HO/RLF events.
+            return 0
         ar = np.arange(self.U)
         best = np.argmax(metric, 1)
         best_v = metric[ar, best]
@@ -282,6 +338,7 @@ class ORANSystemSimulator:
             acc["rlf"] += int(np.sum((cur >= 0) & (new < 0)))
             acc["reconnect"] += int(np.sum((cur < 0) & (new >= 0)))
         self.serving = new
+        self._assoc_last = (metric, new) if ues is None and r.ho_hysteresis_db >= 0 else (None, None)
         return ho
 
     def _sleep_handoff(self, acc):
@@ -305,6 +362,8 @@ class ORANSystemSimulator:
         P_sm = np.stack([P_idle] + [pw.sleep_power[k] for k in SLEEP_LEVELS], 1)   # [S, 4]
         P_tr = mix * P_idle[:, None] + (1 - mix) * P_sm             # transition power per level
         ar_s = np.arange(S)
+        zero_s, zero_si, one_si, five_si = np.zeros(S), np.zeros(S, int), np.ones(S, int), np.full(S, 5)
+        clk = _NULL_CLOCK if self.stage_times is None else StageClock(self.stage_times)
 
         acc = dict(energy=np.zeros(S), served=np.zeros(U), offered=np.zeros(U), dropped=0.0,
                    outage=0.0, qos=0.0, ho=0, busy=np.zeros(S), sleep_t=np.zeros(S),
@@ -318,6 +377,7 @@ class ORANSystemSimulator:
         self._apply_actions(actions)
         self._sleep_handoff(acc)
         demand_mask = np.zeros(U, bool)
+        clk.lap("actions")
 
         ls_every = max(1, cfg.env.n_mini // max(1, cfg.env.ls_updates_per_step))
         for i_mini in range(cfg.env.n_mini):
@@ -330,6 +390,7 @@ class ORANSystemSimulator:
             else:
                 indoor = self.mob.indoor
                 d_in = self.o2i_din
+            clk.lap("mobility")
             if i_mini % ls_every == 0 or self.G is None:
                 o2i = self.o2i_base_db + 0.5 * d_in[:, None]                         # [U, n_tiers]
                 extra = (np.where(indoor[:, None], o2i, 0.0)
@@ -337,9 +398,11 @@ class ORANSystemSimulator:
                 self.G = self.chan.update(xy, extra)
                 self._indoor = indoor
             G, indoor = self.G, self._indoor
+            clk.lap("large_scale")
             self._associate(G, acc)
             serv = self.serving
             cov = serv >= 0
+            clk.lap("association")
 
             # ---------------- traffic
             n_files, bits = self.traffic.arrivals(self.t, dt, self.period_multiplier())
@@ -357,6 +420,7 @@ class ORANSystemSimulator:
                 acc["dropped_ue"][ui] += lost
             self.backlog += add
             demand_mask |= self.backlog > 0
+            clk.lap("traffic")
 
             # ---------------- interference (load-coupled, per-RBG activity)
             on = self.on_air
@@ -383,6 +447,7 @@ class ORANSystemSimulator:
             I = np.maximum(Iub - own, 0.0) + self.chan.noise_prb_w[sidx][:, None]
             valid = self.rbg_valid[sidx]
             rho = np.where(cov[:, None] & valid, g_srv[:, None] / I, 0.0)
+            clk.lap("interference")
 
             # ---------------- 2x2 SU-MIMO link abstraction (only for backlogged, covered UEs)
             self.wb_sinr_db = 10 * np.log10(np.maximum(rho.sum(1) / valid.sum(1), 1e-12))
@@ -403,6 +468,7 @@ class ORANSystemSimulator:
             frac = np.clip(self.timer / dt, 0.0, 1.0)              # transition share of this mini-period
             waking = self.state == ACT
             t_avail = np.where(on, np.where(waking, 1.0 - frac, 1.0), 0.0)
+            clk.lap("fading_link")
 
             # ---------------- PF scheduling
             # ---------------- PF scheduling, independently per (sector, slice) = virtual sector s*K+k
@@ -458,6 +524,7 @@ class ORANSystemSimulator:
             self.backlog -= over
             acc["served"] += served
             acc["served_sec"] += np.bincount(serv[cov], weights=served[cov], minlength=S)
+            clk.lap("scheduling")
 
             # ---------------- energy integration (ON / DEACT -> SLEEP / SLEEP / ACT -> ON)
             # slices transmit concurrently: load = shares of the slices still busy (1 without slicing)
@@ -471,15 +538,15 @@ class ORANSystemSimulator:
             e_deact = dt * (frac * P_tr_l + (1 - frac) * P_sm_l)
             e_act = e_on + dt * frac * P_tr_l
             st = self.state
-            energy = np.select([st == ON, st == DEACT, st == SLEEP, st == ACT],
-                               [e_on, e_deact, dt * P_sm_l, e_act])
-            sleep_t = np.select([st == DEACT, st == SLEEP], [(1 - frac) * dt, np.full(S, dt)], 0.0)
+            # st is one of ON=0, DEACT=1, SLEEP=2, ACT=3: pick per state
+            energy = np.choose(st, [e_on, e_deact, dt * P_sm_l, e_act])
+            sleep_t = np.choose(st, [zero_s, (1 - frac) * dt, np.full(S, dt), zero_s])
             acc["energy"] += energy
             acc["busy"] += util * dt
             acc["busy_slice"] += b_sl * dt
             acc["sleep_t"] += sleep_t
-            occ_col = np.select([st == ON, st == DEACT, st == SLEEP], [0, 1, 1 + lvl], 5)
-            acc["occ"] += np.eye(6)[occ_col] * dt     # on, deact, SM1, SM2, SM3, act
+            occ_col = np.choose(st, [zero_si, one_si, 1 + lvl, five_si])
+            acc["occ"][ar_s, occ_col] += dt           # cols: on, deact, SM1, SM2, SM3, act
 
             in_tr = (st == DEACT) | (st == ACT)
             self.timer = np.where(in_tr, self.timer - dt, self.timer)
@@ -505,6 +572,7 @@ class ORANSystemSimulator:
             self.t += dt
             for hook in self.mini_hooks:
                 hook(self, i_mini, acc)
+            clk.lap("energy_qos")
 
         n = cfg.env.n_mini
         T = cfg.env.decision_interval_s
@@ -549,6 +617,7 @@ class ORANSystemSimulator:
         out.update(self._slice_kpis(acc, T, n))
         self.last = out
         self.step_count += 1
+        clk.lap("kpis")
         return out
 
     def _slice_kpis(self, acc, T, n) -> Dict:
