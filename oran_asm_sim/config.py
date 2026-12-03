@@ -44,7 +44,7 @@ class GeometryConfig:
     # "fill": hexagonal lattice tiling the bbox; "rings": classic 19-site / 57-cell cluster
     layout: str = "viewshed"
     n_rings: int = 2
-    isd_m: float = 500.0           # UMa ISD (TR 38.901 Table 7.8-1)
+    isd_m: float = 500.0           # UMa ISD (TR 38.901 Table 7.2-1)
     center_latlon: Optional[Tuple[float, float]] = None  # default: bbox centre
     lattice_rotation_deg: float = 0.0
     sector_azimuths_deg: Tuple[float, float, float] = (30.0, 150.0, 270.0)  # TR 38.901 7.8
@@ -99,14 +99,14 @@ class RadioConfig:
     downtilt_deg: float = 12.0
     ue_gain_dbi: float = 0.0
     ue_nf_db: float = 9.0          # TR 38.802 / ITU-R M.2412
-    min_dist_2d_m: float = 35.0    # TR 38.901 Table 7.8-1 (UMa)
+    min_dist_2d_m: float = 35.0    # TR 38.901 Table 7.2-1 (UMa)
 
     # Stochastic path loss
     los_model: str = "geometry"    # "geometry" (cached viewsheds of imported buildings) or "stochastic" (38.901 P_LOS)
     shadowing: bool = True
     los_corr_dist_m: float = 50.0  # TR 38.901 Table 7.6.3.1-2
-    sf_corr_dist_los_m: float = 37.0   # UMa (UMi: 10)
-    sf_corr_dist_nlos_m: float = 50.0  # UMa (UMi: 13)
+    sf_corr_dist_los_m: float = 37.0   # UMa (UMi: 10), TR 38.901 Table 7.5-6 Part-1
+    sf_corr_dist_nlos_m: float = 50.0  # UMa (UMi: 13), TR 38.901 Table 7.5-6 Part-1
     rician_k_los_db: float = 9.0   # TR 38.901 Table 7.5-6 (UMa LOS)
 
     # Indoor / in-car penetration (TR 38.901 7.4.3)
@@ -152,7 +152,7 @@ class TierConfig:
     n_tx_chains: int = 2           # hybrid beamforming: 2 digital chains (dual-pol panel)
     scenario: str = "UMi"          # TR 38.901 UMi street canyon (valid to 100 GHz)
     h_bs_m: float = 10.0           # used where no rooftop height applies (hex layouts)
-    min_dist_2d_m: float = 10.0    # TR 38.901 Table 7.8-1 (UMi)
+    min_dist_2d_m: float = 10.0    # TR 38.901 Table 7.2-1 (UMi)
     # 8x8 panel: 8 dBi element (TR 38.901 Table 7.3-1) + 18 dB array gain, folded into g_max
     g_max_dbi: float = 26.0
     hpbw_h_deg: float = 65.0
@@ -181,7 +181,7 @@ class TierConfig:
                        g_max_dbi=self.g_max_dbi, hpbw_h_deg=self.hpbw_h_deg, hpbw_v_deg=self.hpbw_v_deg,
                        downtilt_deg=base.downtilt_deg if self.downtilt_deg is None else self.downtilt_deg,
                        ue_gain_dbi=self.ue_gain_dbi, min_dist_2d_m=self.min_dist_2d_m,
-                       sf_corr_dist_los_m=10.0 if umi else 37.0,     # TR 38.901 Table 7.6.3.1-2
+                       sf_corr_dist_los_m=10.0 if umi else 37.0,     # TR 38.901 Table 7.5-6 Part-1
                        sf_corr_dist_nlos_m=13.0 if umi else 50.0)
 
 
@@ -217,7 +217,7 @@ class HetNetConfig:
     n_macro: Optional[int] = None      # explicit macro count (overrides mmwave_per_macro)
     # explicit macro positions [(lat, lon), ...] (overrides both counts)
     macro_latlons: Optional[Tuple[Tuple[float, float], ...]] = None
-    macro_height_m: float = 25.0       # UMa h_BS (TR 38.901 Table 7.8-1); on a taller roof: roof + mast
+    macro_height_m: float = 25.0       # UMa h_BS (TR 38.901 Table 7.2-1); on a taller roof: roof + mast
     macro_exclusion_m: float = 50.0    # small-cell sites closer than this to a macro are dropped
     macro_layout_seed: int = 0
 

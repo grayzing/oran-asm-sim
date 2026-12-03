@@ -70,7 +70,7 @@ def o2i_loss_db(rng, n, fc_ghz, high_loss_mask, return_parts=False):
     With ``return_parts`` returns (PL_tw + sigma_P * N(0,1), d_2D-in) so a
     geometric indoor distance can replace the random one."""
     l_glass = 2 + 0.2 * fc_ghz
-    l_irr = 23 + 0.3 * fc_ghz
+    l_irr = 25.4 + 0.11 * fc_ghz   # TR 38.901 v19.5.0 Table 7.4.3-1 (Rel-19 update, note 2)
     l_conc = 5 + 4 * fc_ghz
     low = 5 - 10 * np.log10(0.3 * 10 ** (-l_glass / 10) + 0.7 * 10 ** (-l_conc / 10))
     high = 5 - 10 * np.log10(0.7 * 10 ** (-l_irr / 10) + 0.3 * 10 ** (-l_conc / 10))
